@@ -41,16 +41,28 @@ The full specification, with every field and an example for each call, is in
 Every resource supports `GET /v1/<resource>` (list, with `limit`, `offset`
 and usually `search`) and `GET /v1/<resource>/{uuid}`. Writes:
 
-| Resource | POST | PUT/PATCH | DELETE | Permission prefix |
-| --- | --- | --- | --- | --- |
-| `domains` | yes | description, enabled | no | `domain_` (`domain_all` to see other domains) |
-| `extensions` | yes | yes | yes | `extension_` |
-| `voicemails` | no (made with the extension) | yes | no (removed with the extension) | `voicemail_` + `voicemail_domain` |
-| `devices` | yes | yes | yes | `device_` + `device_domain_all` |
-| `ring_groups` | yes | yes | yes | `ring_group_` |
-| `destinations` | yes | yes | yes | `destination_` |
-| `gateways` | yes | yes | yes | `gateway_` |
-| `outbound_routes` | yes | order, enabled, description | yes | `outbound_route_` |
+| Resource | What it is | Writes |
+| --- | --- | --- |
+| `domains` | Tenants | create, update, rename, delete (with confirmation) |
+| `users` | GUI logins and their groups | create, update, delete |
+| `extensions` | SIP accounts, each with a voicemail box | create, update, delete |
+| `voicemails` | Voicemail boxes | update |
+| `devices` | Phones, with lines, keys and settings | create, update, delete |
+| `device_profiles` | Shared key and setting sets for phones | create, update, delete |
+| `gateways` | Trunks | create, update, delete |
+| `outbound_routes` | Which dialed numbers go to which trunk | create, limited update, delete |
+| `destinations` | Inbound, local and caller ID numbers | create, update, delete |
+| `ring_groups` | Numbers that ring several phones | create, update, delete |
+| `ivr_menus` | Auto attendants | create, update, delete |
+| `time_conditions` | Routing by time of day and holidays | create, update, delete |
+| `call_flows` | Day/night style toggles | create, update, delete |
+| `fax` | Fax servers | create, update, delete |
+| `conferences` | Simple conference rooms | create, update, delete |
+| `conference_centers`, `conference_rooms` | Conference centers and their rooms | create, update, delete |
+| `call_center_queues`, `call_center_agents` | Call center queues, tiers and agents | create, update, delete |
+| `call_records` | Call history | read only |
+| `active_calls` | Calls in progress | list, hang up (DELETE) |
+| `calls` | Click to call | create (starts a call) |
 
 Each action needs `<prefix>view`, `add`, `edit` or `delete`. Individual
 fields need the same permission the GUI asks for (for example an extension's
@@ -131,13 +143,4 @@ the cache, reload over the event socket), or FreeSWITCH will not see it.
 
 ## Not covered
 
-- Renaming or deleting a domain.
-- Users and assigning them to extensions, devices or ring groups.
-- Device keys, settings and profiles.
-- IVR menus, time conditions, call flows, fax.
-- On destinations: caller ID conditions, number ranges, custom ringback.
-- On outbound routes: alternate gateways and PIN numbers.
-- Gateways on installs that load them from XML files (the
-  `switch > sip_profiles` setting).
-
-Each class comment in `resources/classes` lists what that resource leaves out.
+See "Not covered by v1" at the end of [docs/API.md](docs/API.md).

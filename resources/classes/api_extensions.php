@@ -8,8 +8,7 @@
  * directory XML, provisioning files).
  *
  * Creating an extension also creates its voicemail box and deleting one
- * removes the box. Devices are a separate resource (api_devices). Assigning
- * users to an extension is not handled.
+ * removes the box. Devices are a separate resource (api_devices).
  */
 class api_extensions extends api_resource {
 
@@ -114,8 +113,12 @@ class api_extensions extends api_resource {
 		$sql .= "order by extension asc, extension_uuid asc ";
 		$sql .= "limit " . $limit . " offset " . $offset;
 		$rows = $this->database->select($sql, $parameters, 'all');
+		$rows = is_array($rows) ? $rows : [];
+		foreach ($rows as &$row) {
+			$row['user_uuids'] = $this->user_uuids($row['extension_uuid']);
+		}
 
-		api_response::collection(is_array($rows) ? $rows : [], $total, $limit, $offset);
+		api_response::collection($rows, $total, $limit, $offset);
 	}
 
 	/**
@@ -135,7 +138,8 @@ class api_extensions extends api_resource {
 		$this->require_permission('extension_add');
 		$body = $this->request->body;
 		$voicemail_option = $body['voicemail'] ?? true;
-		unset($body['voicemail']);
+		$user_uuids = $this->user_input($body);
+		unset($body['voicemail'], $body['user_uuids']);
 		if (!is_bool($voicemail_option) && !(is_array($voicemail_option) && !array_is_list($voicemail_option))) {
 			throw new api_exception(422, 'validation_failed', "The 'voicemail' field must be true, false or an object.");
 		}
@@ -200,6 +204,9 @@ class api_extensions extends api_resource {
 
 		//save
 		$this->save($array, self::app_name, self::app_uuid);
+		if ($user_uuids !== null) {
+			$this->store_users($extension_uuid, $user_uuids, false);
+		}
 		$row = $this->find($extension_uuid, true);
 		if ($voicemail !== null) {
 			$voicemails->make_directory($voicemail_id);
@@ -227,7 +234,15 @@ class api_extensions extends api_resource {
 	public function update(string $id): void {
 		$this->require_permission('extension_edit');
 		$before = $this->find($id, true);
-		$input = $this->input($this->request->body);
+		$body = $this->request->body;
+		$user_uuids = $this->user_input($body);
+		unset($body['user_uuids']);
+		$input = $this->input($body);
+		if (empty($input) && $user_uuids !== null) {
+			//only the assigned users change
+			$this->store_users($id, $user_uuids, true);
+			api_response::data($this->visible($this->find($id, true)));
+		}
 		if (empty($input)) {
 			throw new api_exception(422, 'validation_failed', 'No fields to update.');
 		}
@@ -254,6 +269,9 @@ class api_extensions extends api_resource {
 
 		//save
 		$this->save(['extensions' => [$record]], self::app_name, self::app_uuid);
+		if ($user_uuids !== null) {
+			$this->store_users($id, $user_uuids, true);
+		}
 		$after = $this->find($id, true);
 
 		//keep provisioned device lines in step with a new password
@@ -350,14 +368,78 @@ class api_extensions extends api_resource {
 		if (empty($row) || !is_array($row)) {
 			throw new api_exception(404, 'not_found', 'Extension not found.');
 		}
+		$row['user_uuids'] = $this->user_uuids($id);
 		return $row;
+	}
+
+	/**
+	 * The users assigned to an extension; they see it as theirs in the GUI.
+	 */
+	private function user_uuids(string $extension_uuid): array {
+		$sql = "select user_uuid from v_extension_users where domain_uuid = :domain_uuid and extension_uuid = :extension_uuid order by user_uuid ";
+		$users = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'extension_uuid' => $extension_uuid], 'all');
+		return array_column(is_array($users) ? $users : [], 'user_uuid');
+	}
+
+	/**
+	 * Validate "user_uuids" in a request body.
+	 *
+	 * @return array|null The user uuids, or null when the field was not sent
+	 */
+	private function user_input(array $body): ?array {
+		if (!array_key_exists('user_uuids', $body)) {
+			return null;
+		}
+		$this->require_permission('extension_user_edit');
+		if (!is_array($body['user_uuids']) || !array_is_list($body['user_uuids'])) {
+			throw new api_exception(422, 'validation_failed', "The 'user_uuids' field must be a list of user UUIDs.");
+		}
+		$user_uuids = [];
+		$errors = [];
+		foreach (array_unique($body['user_uuids'], SORT_REGULAR) as $i => $user_uuid) {
+			$sql = "select count(*) from v_users where domain_uuid = :domain_uuid and user_uuid = :user_uuid ";
+			if (!is_uuid($user_uuid) || (int)$this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'user_uuid' => $user_uuid], 'column') === 0) {
+				$errors["user_uuids[$i]"] = 'No user with this uuid in this domain.';
+				continue;
+			}
+			$user_uuids[] = $user_uuid;
+		}
+		$this->stop_on_errors($errors);
+		return $user_uuids;
+	}
+
+	/**
+	 * Assign users to an extension.
+	 *
+	 * @param bool $replace Remove the users assigned before
+	 */
+	private function store_users(string $extension_uuid, array $user_uuids, bool $replace): void {
+		if ($replace) {
+			$array = ['extension_users' => [['extension_uuid' => $extension_uuid, 'domain_uuid' => $this->domain_uuid]]];
+			$this->delete_rows($array, ['extension_user_delete'], self::app_name, self::app_uuid);
+		}
+		if (empty($user_uuids)) {
+			return;
+		}
+		$rows = [];
+		foreach ($user_uuids as $user_uuid) {
+			$rows[] = ['extension_user_uuid' => uuid(), 'domain_uuid' => $this->domain_uuid, 'user_uuid' => $user_uuid, 'extension_uuid' => $extension_uuid];
+		}
+		$permissions = permissions::new();
+		$permissions->add('extension_user_add', 'temp');
+		try {
+			$this->save(['extension_users' => $rows], self::app_name, self::app_uuid);
+		}
+		finally {
+			$permissions->delete('extension_user_add', 'temp');
+		}
 	}
 
 	/**
 	 * Remove the fields the user may not read from a full row.
 	 */
 	private function visible(array $row): array {
-		return array_intersect_key($row, array_flip($this->columns()));
+		return array_intersect_key($row, array_flip(array_merge($this->columns(), ['user_uuids'])));
 	}
 
 	/**

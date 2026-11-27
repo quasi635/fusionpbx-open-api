@@ -10,8 +10,8 @@
  *    "destinations": [{"destination_number": "101"}, {"destination_number": "102"}]}
  *
  * Follows app/ring_groups/ring_group_edit.php, including the dialplan it
- * creates for the ring group's number. Ring group users, greetings, call
- * forwarding and missed call notifications are not handled.
+ * creates for the ring group's number. Destination number ranges and
+ * generating a greeting from text are not handled.
  */
 class api_ring_groups extends api_resource {
 
@@ -33,6 +33,17 @@ class api_ring_groups extends api_resource {
 		'ring_group_cid_name_prefix' => ['string', 'ring_group_cid_name_prefix'],
 		'ring_group_cid_number_prefix' => ['string', 'ring_group_cid_number_prefix'],
 		'ring_group_ringback' => ['string', null],
+		'ring_group_greeting' => ['string', null],
+		'ring_group_distinctive_ring' => ['string', null],
+		'ring_group_exit_key' => ['string', 'ring_group_exit_key'],
+		'ring_group_call_screen_enabled' => ['boolean', 'ring_group_call_screen_enabled'],
+		'ring_group_call_forward_enabled' => ['boolean', null],
+		'ring_group_follow_me_enabled' => ['boolean', null],
+		'ring_group_forward_enabled' => ['boolean', 'ring_group_forward'],
+		'ring_group_forward_destination' => ['string', 'ring_group_forward'],
+		'ring_group_forward_toll_allow' => ['string', 'ring_group_forward_toll_allow'],
+		'ring_group_missed_call_app' => ['string', 'ring_group_missed_call'],
+		'ring_group_missed_call_data' => ['string', 'ring_group_missed_call'],
 		'ring_group_enabled' => ['boolean', null],
 		'ring_group_description' => ['string', null],
 	];
@@ -77,6 +88,7 @@ class api_ring_groups extends api_resource {
 		$rows = is_array($rows) ? $rows : [];
 		foreach ($rows as &$row) {
 			$row['destinations'] = $this->destinations($row['ring_group_uuid']);
+			$row['user_uuids'] = $this->user_uuids($row['ring_group_uuid']);
 		}
 
 		api_response::collection($rows, $total, $limit, $offset);
@@ -97,7 +109,7 @@ class api_ring_groups extends api_resource {
 	 */
 	public function create(): void {
 		$this->require_permission('ring_group_add');
-		[$input, $destinations] = $this->input();
+		[$input, $destinations, $user_uuids] = $this->input();
 
 		$errors = [];
 		foreach (['ring_group_name', 'ring_group_extension'] as $name) {
@@ -135,6 +147,9 @@ class api_ring_groups extends api_resource {
 		$record['ring_group_context'] = $this->domain_name;
 
 		$this->store($record, $destinations ?? []);
+		if ($user_uuids !== null) {
+			$this->store_users($record['ring_group_uuid'], $user_uuids, false);
+		}
 		api_response::data($this->find($record['ring_group_uuid']), 201);
 	}
 
@@ -146,8 +161,8 @@ class api_ring_groups extends api_resource {
 	public function update(string $id): void {
 		$this->require_permission('ring_group_edit');
 		$before = $this->find($id);
-		[$input, $destinations] = $this->input();
-		if (empty($input) && $destinations === null) {
+		[$input, $destinations, $user_uuids] = $this->input();
+		if (empty($input) && $destinations === null && $user_uuids === null) {
 			throw new api_exception(422, 'validation_failed', 'No fields to update.');
 		}
 
@@ -182,6 +197,9 @@ class api_ring_groups extends api_resource {
 		}
 
 		$this->store($record, $destinations ?? []);
+		if ($user_uuids !== null) {
+			$this->store_users($id, $user_uuids, true);
+		}
 		api_response::data($this->find($id));
 	}
 
@@ -221,6 +239,11 @@ class api_ring_groups extends api_resource {
 	 * FreeSWITCH reload the dialplan.
 	 */
 	private function store(array $record, array $destinations): void {
+		//forwarding needs somewhere to forward to, as in the GUI
+		if (array_key_exists('ring_group_forward_destination', $record) && $record['ring_group_forward_destination'] === '') {
+			$record['ring_group_forward_enabled'] = 'false';
+		}
+
 		//destinations
 		if (!empty($destinations)) {
 			$this->require_permission('ring_group_destination_add');
@@ -233,12 +256,12 @@ class api_ring_groups extends api_resource {
 		}
 
 		//dialplan
-		$xml = "<extension name=\"" . xml::sanitize($record['ring_group_name']) . "\" continue=\"\" uuid=\"" . xml::sanitize($record['dialplan_uuid']) . "\">\n";
-		$xml .= "	<condition field=\"destination_number\" expression=\"^" . xml::sanitize($record['ring_group_extension']) . "$\">\n";
+		$xml = "<extension name=\"" . $this->xml_attribute($record['ring_group_name']) . "\" continue=\"\" uuid=\"" . $this->xml_attribute($record['dialplan_uuid']) . "\">\n";
+		$xml .= "	<condition field=\"destination_number\" expression=\"^" . $this->xml_attribute($record['ring_group_extension']) . "$\">\n";
 		if ($this->settings->get('ring_group', 'ring_ready', true)) {
 			$xml .= "		<action application=\"ring_ready\" data=\"\"/>\n";
 		}
-		$xml .= "		<action application=\"set\" data=\"ring_group_uuid=" . xml::sanitize($record['ring_group_uuid']) . "\"/>\n";
+		$xml .= "		<action application=\"set\" data=\"ring_group_uuid=" . $this->xml_attribute($record['ring_group_uuid']) . "\"/>\n";
 		$xml .= "		<action application=\"set\" data=\"record_stereo=true\"/>\n";
 		$xml .= "		<action application=\"lua\" data=\"app.lua ring_groups\"/>\n";
 		$xml .= "	</condition>\n";
@@ -273,6 +296,33 @@ class api_ring_groups extends api_resource {
 		$this->clear_cache($record['ring_group_context']);
 	}
 
+	/**
+	 * Assign users to the ring group; they can then manage it in the GUI.
+	 *
+	 * @param bool $replace Remove the users assigned before
+	 */
+	private function store_users(string $ring_group_uuid, array $user_uuids, bool $replace): void {
+		if ($replace) {
+			$array = ['ring_group_users' => [['ring_group_uuid' => $ring_group_uuid, 'domain_uuid' => $this->domain_uuid]]];
+			$this->delete_rows($array, ['ring_group_user_delete'], self::app_name, self::app_uuid);
+		}
+		if (empty($user_uuids)) {
+			return;
+		}
+		$rows = [];
+		foreach ($user_uuids as $user_uuid) {
+			$rows[] = ['ring_group_user_uuid' => uuid(), 'domain_uuid' => $this->domain_uuid, 'ring_group_uuid' => $ring_group_uuid, 'user_uuid' => $user_uuid];
+		}
+		$permissions = permissions::new();
+		$permissions->add('ring_group_user_add', 'temp');
+		try {
+			$this->save(['ring_group_users' => $rows], self::app_name, self::app_uuid);
+		}
+		finally {
+			$permissions->delete('ring_group_user_add', 'temp');
+		}
+	}
+
 	private function clear_cache(?string $context): void {
 		$cache = new cache($this->settings);
 		$cache->delete('dialplan:' . (!empty($context) ? $context : $this->domain_name));
@@ -290,7 +340,14 @@ class api_ring_groups extends api_resource {
 			throw new api_exception(404, 'not_found', 'Ring group not found.');
 		}
 		$row['destinations'] = $this->destinations($id);
+		$row['user_uuids'] = $this->user_uuids($id);
 		return $row;
+	}
+
+	private function user_uuids(string $ring_group_uuid): array {
+		$sql = "select user_uuid from v_ring_group_users where domain_uuid = :domain_uuid and ring_group_uuid = :ring_group_uuid order by user_uuid ";
+		$users = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'ring_group_uuid' => $ring_group_uuid], 'all');
+		return array_column(is_array($users) ? $users : [], 'user_uuid');
 	}
 
 	private function destinations(string $ring_group_uuid): array {
@@ -328,7 +385,7 @@ class api_ring_groups extends api_resource {
 	/**
 	 * Validate the request body.
 	 *
-	 * @return array [fields to save, destinations or null when "destinations" was not sent]
+	 * @return array [fields to save, destinations or null when not sent, user uuids or null when not sent]
 	 */
 	private function input(): array {
 		$body = $this->request->body;
@@ -336,7 +393,9 @@ class api_ring_groups extends api_resource {
 		$has_destinations = array_key_exists('destinations', $body);
 		$timeout_action = $body['timeout_action'] ?? null;
 		$has_timeout_action = array_key_exists('timeout_action', $body);
-		unset($body['destinations'], $body['timeout_action']);
+		$users_body = $body['user_uuids'] ?? null;
+		$has_users = array_key_exists('user_uuids', $body);
+		unset($body['destinations'], $body['timeout_action'], $body['user_uuids']);
 
 		$errors = [];
 		$input = $this->convert($body, self::fields, self::read_only, $errors);
@@ -349,6 +408,67 @@ class api_ring_groups extends api_resource {
 		}
 		if (isset($input['ring_group_caller_id_name'])) {
 			$input['ring_group_caller_id_name'] = str_replace(':', '', $input['ring_group_caller_id_name']);
+		}
+		//a recording file name, phrase or sound, as chosen in the GUI's greeting list
+		if (isset($input['ring_group_greeting']) && $input['ring_group_greeting'] !== '' && (!preg_match('#^[A-Za-z0-9_.:/ -]+$#', $input['ring_group_greeting']) || strpos($input['ring_group_greeting'], '..') !== false)) {
+			$errors['ring_group_greeting'] = 'May only contain letters, digits, spaces and _ . : / -';
+		}
+		if (isset($input['ring_group_exit_key']) && $input['ring_group_exit_key'] !== '' && !preg_match('/^[0-9*#]$/', $input['ring_group_exit_key'])) {
+			$errors['ring_group_exit_key'] = 'Must be one digit, * or #.';
+		}
+		foreach (['ring_group_forward_destination'] as $name) {
+			if (isset($input[$name]) && $input[$name] !== '' && !preg_match('/^[0-9+*#]+$/', $input[$name])) {
+				$errors[$name] = 'May only contain digits, +, * and #.';
+			}
+		}
+		if (isset($input['ring_group_forward_toll_allow']) && $input['ring_group_forward_toll_allow'] !== '' && !preg_match('/^[A-Za-z0-9_,:-]+$/', $input['ring_group_forward_toll_allow'])) {
+			$errors['ring_group_forward_toll_allow'] = 'May only contain letters, digits and _ , : -';
+		}
+
+		//missed call notification: an app and who to tell, sent together
+		if (array_key_exists('ring_group_missed_call_app', $input) || array_key_exists('ring_group_missed_call_data', $input)) {
+			$app = $input['ring_group_missed_call_app'] ?? '';
+			$data = $input['ring_group_missed_call_data'] ?? '';
+			if ($app === '' && $data === '') {
+				$input['ring_group_missed_call_app'] = '';
+				$input['ring_group_missed_call_data'] = '';
+			}
+			elseif ($app === 'email') {
+				$addresses = array_filter(explode(',', str_replace([';', ' '], [',', ''], $data)), 'strlen');
+				if (empty($addresses) || count(array_filter($addresses, 'valid_email')) !== count($addresses)) {
+					$errors['ring_group_missed_call_data'] = 'Must be one or more email addresses separated by commas.';
+				}
+				$input['ring_group_missed_call_data'] = implode(',', $addresses);
+			}
+			elseif ($app === 'text') {
+				$number = str_replace(['-', '.', '(', ')', ' '], '', $data);
+				if (!ctype_digit($number)) {
+					$errors['ring_group_missed_call_data'] = 'Must be a phone number.';
+				}
+				$input['ring_group_missed_call_data'] = $number;
+			}
+			else {
+				$errors['ring_group_missed_call_app'] = "Must be 'email' or 'text', sent together with ring_group_missed_call_data.";
+			}
+		}
+
+		//users must belong to the domain
+		$user_uuids = null;
+		if ($has_users) {
+			if (!is_array($users_body) || !array_is_list($users_body)) {
+				$errors['user_uuids'] = 'Must be a list of user UUIDs.';
+			}
+			else {
+				$user_uuids = [];
+				foreach (array_unique($users_body, SORT_REGULAR) as $i => $user_uuid) {
+					$sql = "select count(*) from v_users where domain_uuid = :domain_uuid and user_uuid = :user_uuid ";
+					if (!is_uuid($user_uuid) || (int)$this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'user_uuid' => $user_uuid], 'column') === 0) {
+						$errors["user_uuids[$i]"] = 'No user with this uuid in this domain.';
+						continue;
+					}
+					$user_uuids[] = $user_uuid;
+				}
+			}
 		}
 
 		//where the call goes when nobody answers
@@ -404,7 +524,7 @@ class api_ring_groups extends api_resource {
 		}
 
 		$this->stop_on_errors($errors);
-		return [$input, $destinations];
+		return [$input, $destinations, $user_uuids];
 	}
 
 }

@@ -82,6 +82,7 @@ class api_auth {
 			'domain_uuid' => $domain_uuid,
 			'domain_name' => $domain_name,
 			'user_uuid' => $user['user_uuid'],
+			'user_domain_uuid' => $user['domain_uuid'],
 			'username' => $user['username'],
 			'settings' => $settings,
 		];

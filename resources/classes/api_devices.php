@@ -10,9 +10,21 @@
  *   {"device_address": "80:5E:C0:12:34:56", "device_template": "yealink/t27g",
  *    "lines": [{"line_number": 1, "extension": "101"}]}
  *
+ * Its "keys" are the programmable keys (line, BLF, speed dial...) and its
+ * "settings" override provisioning settings for this one phone. Both are
+ * nested lists that are replaced as a whole when sent, the same as "lines".
+ *
+ *   PATCH /v1/devices/<uuid>
+ *   {"keys": [{"device_key_category": "memory", "device_key_type": "16",
+ *              "device_key_value": "102", "device_key_label": "Workshop"}],
+ *    "settings": [{"device_setting_subcategory": "yealink_time_zone", "device_setting_value": "-5"}]}
+ *
  * Follows app/devices/device_edit.php and the device part of
- * app/extensions/extension_edit.php. Device keys, settings and profiles are
- * not handled.
+ * app/extensions/extension_edit.php. Not handled: device_username and
+ * device_password, device_serial_number, device_firmware_version, the
+ * alternate device, device_key_protected, device_setting_category and
+ * device_setting_name (the edit page does not set those three either).
+ * Device profiles themselves are in api_device_profiles.
  */
 class api_devices extends api_resource {
 
@@ -31,6 +43,8 @@ class api_devices extends api_resource {
 		'device_location' => ['string', 'device_location'],
 		'device_enabled' => ['boolean', 'device_enable'],
 		'device_description' => ['string', 'device_description'],
+		'device_profile_uuid' => ['string', 'device_profile_view'],
+		'device_user_uuid' => ['string', 'device_user'],
 	];
 
 	const read_only = [
@@ -53,6 +67,41 @@ class api_devices extends api_resource {
 	];
 
 	const line_columns = 'device_line_uuid, line_number, server_address, label, display_name, user_id, auth_id, sip_port, sip_transport, register_expires, enabled';
+
+	/**
+	 * Writable key fields.
+	 */
+	const key_fields = [
+		'device_key_category' => ['string', null],
+		'device_key_vendor' => ['string', null],
+		'device_key_id' => ['integer', 'device_key_id'],
+		'device_key_type' => ['string', null],
+		'device_key_subtype' => ['string', null],
+		'device_key_line' => ['integer', 'device_key_line'],
+		'device_key_value' => ['string', null],
+		'device_key_extension' => ['string', 'device_key_extension'],
+		'device_key_label' => ['string', null],
+		'device_key_icon' => ['string', 'device_key_icon'],
+	];
+
+	/**
+	 * Writable setting fields. The edit page uses the subcategory as the
+	 * setting's name, and so does provisioning.
+	 */
+	const setting_fields = [
+		'device_setting_subcategory' => ['string', null],
+		'device_setting_value' => ['string', null],
+		'device_setting_enabled' => ['boolean', null],
+		'device_setting_description' => ['string', null],
+	];
+
+	/**
+	 * The key categories of the edit page. Polycom has no memory or expansion keys.
+	 */
+	const key_categories = ['line', 'memory', 'programmable', 'expansion', 'expansion-1', 'expansion-2', 'expansion-3', 'expansion-4', 'expansion-5', 'expansion-6'];
+	const key_categories_polycom = ['line', 'programmable'];
+
+	private $key_vendors = null;
 
 	/**
 	 * GET /v1/devices?limit=50&offset=0&search=
@@ -78,8 +127,9 @@ class api_devices extends api_resource {
 		$rows = $this->database->select($sql, $parameters, 'all');
 		$rows = is_array($rows) ? $rows : [];
 		foreach ($rows as &$row) {
-			$row['lines'] = $this->lines($row['device_uuid']);
+			$row = $this->with_children($row);
 		}
+		unset($row);
 
 		api_response::collection($rows, $total, $limit, $offset);
 	}
@@ -97,7 +147,7 @@ class api_devices extends api_resource {
 	 */
 	public function create(): void {
 		$this->require_access('device_add');
-		[$input, $lines] = $this->input();
+		[$input, $lines, $keys, $settings] = $this->input(null);
 
 		if (empty($input['device_address'])) {
 			throw new api_exception(422, 'validation_failed', "The 'device_address' field is required.");
@@ -128,6 +178,16 @@ class api_devices extends api_resource {
 			$this->require_permission('device_line_add');
 			$record['device_lines'] = $this->line_records($device_uuid, $lines);
 		}
+		if (!empty($keys)) {
+			$this->require_permission('device_key_edit');
+			$this->require_permission('device_key_add');
+			$record['device_keys'] = $this->child_records($device_uuid, $keys, 'device_key_uuid');
+		}
+		if (!empty($settings)) {
+			$this->require_permission('device_setting_edit');
+			$this->require_permission('device_setting_add');
+			$record['device_settings'] = $this->child_records($device_uuid, $settings, 'device_setting_uuid');
+		}
 
 		$this->save(['devices' => [$record]], self::app_name, self::app_uuid);
 		$this->write_provision([$device_uuid]);
@@ -136,14 +196,14 @@ class api_devices extends api_resource {
 
 	/**
 	 * PUT or PATCH /v1/devices/<uuid>
-	 * Only the fields that are sent are changed. If "lines" is sent it
-	 * replaces all of the device's lines.
+	 * Only the fields that are sent are changed. If "lines", "keys" or
+	 * "settings" is sent it replaces all of the device's lines, keys or settings.
 	 */
 	public function update(string $id): void {
 		$this->require_access('device_edit');
 		$before = $this->find($id);
-		[$input, $lines] = $this->input();
-		if (empty($input) && $lines === null) {
+		[$input, $lines, $keys, $settings] = $this->input($before);
+		if (empty($input) && $lines === null && $keys === null && $settings === null) {
 			throw new api_exception(422, 'validation_failed', 'No fields to update.');
 		}
 		if (array_key_exists('device_address', $input)) {
@@ -160,13 +220,43 @@ class api_devices extends api_resource {
 			$record['device_vendor'] = $this->vendor($record);
 		}
 
-		//replace the lines
+		//check the permissions for every list before any of them is changed
 		if ($lines !== null) {
 			$this->require_permission('device_line_add');
 			$this->require_permission('device_line_delete');
+		}
+		if ($keys !== null) {
+			$this->require_permission('device_key_edit');
+			$this->require_permission('device_key_add');
+			$this->require_permission('device_key_delete');
+		}
+		if ($settings !== null) {
+			$this->require_permission('device_setting_edit');
+			$this->require_permission('device_setting_add');
+			$this->require_permission('device_setting_delete');
+		}
+
+		//replace the lines
+		if ($lines !== null) {
 			$this->delete_rows(['device_lines' => [['device_uuid' => $id, 'domain_uuid' => $this->domain_uuid]]], [], self::app_name, self::app_uuid);
 			if (!empty($lines)) {
 				$record['device_lines'] = $this->line_records($id, $lines);
+			}
+		}
+
+		//replace the keys
+		if ($keys !== null) {
+			$this->delete_rows(['device_keys' => [['device_uuid' => $id, 'domain_uuid' => $this->domain_uuid]]], [], self::app_name, self::app_uuid);
+			if (!empty($keys)) {
+				$record['device_keys'] = $this->child_records($id, $keys, 'device_key_uuid');
+			}
+		}
+
+		//replace the settings
+		if ($settings !== null) {
+			$this->delete_rows(['device_settings' => [['device_uuid' => $id, 'domain_uuid' => $this->domain_uuid]]], [], self::app_name, self::app_uuid);
+			if (!empty($settings)) {
+				$record['device_settings'] = $this->child_records($id, $settings, 'device_setting_uuid');
 			}
 		}
 
@@ -224,7 +314,22 @@ class api_devices extends api_resource {
 		if (empty($row) || !is_array($row)) {
 			throw new api_exception(404, 'not_found', 'Device not found.');
 		}
-		$row['lines'] = $this->lines($id);
+		return $this->with_children($row);
+	}
+
+	/**
+	 * Add the lines, keys and settings to a device row. Keys and settings are
+	 * only shown to users who can edit them, as on the edit page; settings
+	 * can hold passwords.
+	 */
+	private function with_children(array $row): array {
+		$row['lines'] = $this->lines($row['device_uuid']);
+		if (permission_exists('device_key_edit')) {
+			$row['keys'] = $this->keys($row['device_uuid']);
+		}
+		if (permission_exists('device_setting_edit')) {
+			$row['settings'] = $this->settings_rows($row['device_uuid']);
+		}
 		return $row;
 	}
 
@@ -237,6 +342,261 @@ class api_devices extends api_resource {
 		$sql .= "order by cast(line_number as numeric) asc ";
 		$rows = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'device_uuid' => $device_uuid], 'all');
 		return is_array($rows) ? $rows : [];
+	}
+
+	/**
+	 * The device's keys, in the order of the edit page.
+	 */
+	private function keys(string $device_uuid): array {
+		$sql = "select device_key_uuid, " . implode(', ', array_keys(self::key_fields)) . " from v_device_keys ";
+		$sql .= "where domain_uuid = :domain_uuid and device_uuid = :device_uuid ";
+		$sql .= "order by device_key_vendor asc, " . self::key_order('device_key_category') . ", cast(device_key_id as numeric) asc ";
+		$rows = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'device_uuid' => $device_uuid], 'all');
+		return is_array($rows) ? $rows : [];
+	}
+
+	/**
+	 * The device's settings.
+	 */
+	private function settings_rows(string $device_uuid): array {
+		$sql = "select device_setting_uuid, " . implode(', ', array_keys(self::setting_fields)) . " from v_device_settings ";
+		$sql .= "where domain_uuid = :domain_uuid and device_uuid = :device_uuid ";
+		$sql .= "order by device_setting_subcategory asc ";
+		$rows = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'device_uuid' => $device_uuid], 'all');
+		return is_array($rows) ? $rows : [];
+	}
+
+	/**
+	 * SQL to sort keys by category the way the edit pages do.
+	 */
+	public static function key_order(string $column): string {
+		$sql = "case " . $column . " ";
+		foreach (self::key_categories as $i => $category) {
+			$sql .= "when '" . $category . "' then " . ($i + 1) . " ";
+		}
+		return $sql . "else 100 end";
+	}
+
+	/**
+	 * The enabled vendors with the key types (vendor functions) each allows.
+	 *
+	 * @return array lower case vendor name => ['name' => vendor name, 'types' => [key type value => its name, ...]]
+	 */
+	public function key_vendors(): array {
+		if ($this->key_vendors === null) {
+			$this->key_vendors = [];
+			$rows = $this->database->select("select name from v_device_vendors where enabled = true order by name asc ", null, 'all');
+			foreach (is_array($rows) ? $rows : [] as $row) {
+				if (!empty($row['name'])) {
+					$this->key_vendors[strtolower($row['name'])] = ['name' => $row['name'], 'types' => []];
+				}
+			}
+			$sql = "select v.name as vendor_name, f.type, f.value ";
+			$sql .= "from v_device_vendors as v, v_device_vendor_functions as f ";
+			$sql .= "where v.device_vendor_uuid = f.device_vendor_uuid ";
+			$sql .= "and v.enabled = true and f.enabled = true ";
+			$sql .= "order by v.name asc, f.type asc ";
+			$rows = $this->database->select($sql, null, 'all');
+			foreach (is_array($rows) ? $rows : [] as $row) {
+				$vendor = strtolower((string)$row['vendor_name']);
+				if (isset($this->key_vendors[$vendor]) && (string)$row['value'] !== '' && !isset($this->key_vendors[$vendor]['types'][(string)$row['value']])) {
+					$this->key_vendors[$vendor]['types'][(string)$row['value']] = (string)$row['type'];
+				}
+			}
+		}
+		return $this->key_vendors;
+	}
+
+	/**
+	 * Validate a list of keys. Used for device keys and, with the "profile_key_"
+	 * prefix, for device profile keys.
+	 *
+	 * @param mixed       $body           The "keys" value from the request
+	 * @param string      $prefix         Field name prefix: "device_key_" or "profile_key_"
+	 * @param array       $fields         Writable key fields, as for convert()
+	 * @param array       $ignore         Read-only key fields
+	 * @param string|null $default_vendor  Vendor for keys sent without one
+	 * @param bool        $vendor_required Whether every key must have a vendor
+	 * @param array       $errors          Receives the field errors
+	 *
+	 * @return array The validated keys
+	 */
+	public function keys_input($body, string $prefix, array $fields, array $ignore, ?string $default_vendor, bool $vendor_required, array &$errors): array {
+		if (!is_array($body) || !array_is_list($body)) {
+			$errors['keys'] = 'Must be a list.';
+			return [];
+		}
+		$vendors = $this->key_vendors();
+		$default_vendor = strtolower((string)$default_vendor);
+		if (!isset($vendors[$default_vendor])) {
+			$default_vendor = '';
+		}
+
+		$keys = [];
+		$used = [];
+		foreach ($body as $i => $key_body) {
+			if (!is_array($key_body) || array_is_list($key_body)) {
+				$errors["keys[$i]"] = 'Must be an object.';
+				continue;
+			}
+
+			//the list is replaced as a whole, so an empty field the user may not set is the same as leaving it out
+			foreach ($key_body as $name => $value) {
+				if (($value === null || $value === '') && isset($fields[$name][1]) && !permission_exists($fields[$name][1])) {
+					unset($key_body[$name]);
+				}
+			}
+			$key_errors = [];
+			$key = $this->convert($key_body, $fields, $ignore, $key_errors);
+			foreach ($key_errors as $name => $message) {
+				$errors["keys[$i].$name"] = $message;
+			}
+
+			//vendor: the one that was sent, else the device's vendor, else none (the key is used for every vendor)
+			$vendor = array_key_exists($prefix . 'vendor', $key) ? strtolower($key[$prefix . 'vendor']) : $default_vendor;
+			if ($vendor !== '' && !isset($vendors[$vendor])) {
+				$errors["keys[$i].{$prefix}vendor"] = 'Unknown vendor. Use one of: ' . implode(', ', array_keys($vendors)) . '.';
+				continue;
+			}
+			if ($vendor === '' && $vendor_required) {
+				$errors["keys[$i].{$prefix}vendor"] = 'The key vendor is required.';
+				continue;
+			}
+			$key[$prefix . 'vendor'] = $vendor !== '' ? $vendors[$vendor]['name'] : '';
+
+			//category
+			$category = $key[$prefix . 'category'] ?? '';
+			$categories = $vendor === 'polycom' ? self::key_categories_polycom : self::key_categories;
+			if (isset($key_errors[$prefix . 'category'])) {
+				//already reported
+			}
+			elseif ($category === '') {
+				$errors["keys[$i].{$prefix}category"] = 'The key category is required.';
+			}
+			elseif (!in_array($category, $categories, true)) {
+				$errors["keys[$i].{$prefix}category"] = 'Must be one of: ' . implode(', ', $categories) . '.';
+			}
+
+			//type: one of the vendor's functions
+			$type = $key[$prefix . 'type'] ?? '';
+			if ($vendor !== '') {
+				$types = $vendors[$vendor]['types'];
+			}
+			else {
+				$types = [];
+				foreach ($vendors as $row) {
+					$types += $row['types'];
+				}
+			}
+			if (isset($key_errors[$prefix . 'type'])) {
+				//already reported
+			}
+			elseif ($type === '') {
+				$errors["keys[$i].{$prefix}type"] = 'The key type is required.';
+			}
+			elseif (!isset($types[$type])) {
+				if ($vendor !== '') {
+					$allowed = [];
+					foreach ($types as $value => $name) {
+						$allowed[] = (string)$value === $name ? $name : "$value ($name)";
+					}
+					$errors["keys[$i].{$prefix}type"] = "Not a key type of vendor '$vendor'. Use one of: " . implode(', ', $allowed) . '.';
+				}
+				else {
+					$errors["keys[$i].{$prefix}type"] = 'Not a key type of any vendor.';
+				}
+			}
+
+			//the edit pages offer key ids 1 to 255 and lines 0 to 99
+			$key_id = $key[$prefix . 'id'] ?? '';
+			if ($key_id !== '' && ((int)$key_id < 1 || (int)$key_id > 255)) {
+				$errors["keys[$i].{$prefix}id"] = 'Must be from 1 to 255.';
+			}
+			$key_line = $key[$prefix . 'line'] ?? '';
+			if ($key_line !== '' && (int)$key_line > 99) {
+				$errors["keys[$i].{$prefix}line"] = 'Must be from 0 to 99.';
+			}
+
+			//a key id may be used once for each vendor and category
+			if ($key_id !== '') {
+				$key[$prefix . 'id'] = (string)(int)$key_id;
+				$slot = $vendor . '|' . $category . '|' . (int)$key_id;
+				if (isset($used[$slot])) {
+					$errors["keys[$i].{$prefix}id"] = "Key ids must be different within a vendor and category.";
+				}
+				$used[$slot] = true;
+			}
+			$keys[$i] = $key;
+		}
+
+		//default key id: the next free one in the vendor and category
+		foreach ($keys as $i => $key) {
+			if (($key[$prefix . 'id'] ?? '') === '') {
+				$group = strtolower($key[$prefix . 'vendor']) . '|' . ($key[$prefix . 'category'] ?? '') . '|';
+				$key_id = 1;
+				while (isset($used[$group . $key_id])) {
+					$key_id++;
+				}
+				if ($key_id > 255) {
+					$errors["keys[$i].{$prefix}id"] = 'There is no free key id in this category.';
+					continue;
+				}
+				$used[$group . $key_id] = true;
+				$keys[$i][$prefix . 'id'] = (string)$key_id;
+			}
+		}
+		return array_values($keys);
+	}
+
+	/**
+	 * Validate a list of settings. Used for device settings and for device
+	 * profile settings.
+	 *
+	 * @param mixed  $body       The "settings" value from the request
+	 * @param string $prefix     Field name prefix: "device_setting_" or "profile_setting_"
+	 * @param string $name_field The field that holds the setting's name
+	 * @param array  $fields     Writable setting fields, as for convert()
+	 * @param array  $ignore     Read-only setting fields
+	 * @param array  $errors     Receives the field errors
+	 *
+	 * @return array The validated settings
+	 */
+	public function settings_input($body, string $prefix, string $name_field, array $fields, array $ignore, array &$errors): array {
+		if (!is_array($body) || !array_is_list($body)) {
+			$errors['settings'] = 'Must be a list.';
+			return [];
+		}
+		$settings = [];
+		$names = [];
+		foreach ($body as $i => $setting_body) {
+			if (!is_array($setting_body) || array_is_list($setting_body)) {
+				$errors["settings[$i]"] = 'Must be an object.';
+				continue;
+			}
+			$setting_errors = [];
+			$setting = $this->convert($setting_body, $fields, $ignore, $setting_errors);
+			foreach ($setting_errors as $name => $message) {
+				$errors["settings[$i].$name"] = $message;
+			}
+
+			//the name becomes a variable in the provisioning templates
+			$name = $setting[$name_field] ?? '';
+			if (isset($setting_errors[$name_field])) {
+				//already reported
+			}
+			elseif ($name === '') {
+				$errors["settings[$i].$name_field"] = 'The setting name is required.';
+			}
+			elseif (!preg_match('/^[A-Za-z0-9_.\-]+$/', $name)) {
+				$errors["settings[$i].$name_field"] = 'May only contain letters, digits, underscores, dots and dashes.';
+			}
+			elseif (in_array($name, $names, true)) {
+				$errors["settings[$i].$name_field"] = 'Setting names must be different.';
+			}
+			$names[] = $name;
+			$settings[] = $setting + [$prefix . 'enabled' => 'true'];
+		}
+		return $settings;
 	}
 
 	/**
@@ -270,13 +630,19 @@ class api_devices extends api_resource {
 	/**
 	 * Validate the request body.
 	 *
-	 * @return array [device fields to save, validated lines or null when "lines" was not sent]
+	 * @param array|null $before The device as it is now, or null when it is being created
+	 *
+	 * @return array [device fields to save, lines, keys, settings]; each list is null when it was not sent
 	 */
-	private function input(): array {
+	private function input(?array $before): array {
 		$body = $this->request->body;
 		$lines_body = $body['lines'] ?? null;
 		$has_lines = array_key_exists('lines', $body);
-		unset($body['lines']);
+		$keys_body = $body['keys'] ?? null;
+		$has_keys = array_key_exists('keys', $body);
+		$settings_body = $body['settings'] ?? null;
+		$has_settings = array_key_exists('settings', $body);
+		unset($body['lines'], $body['keys'], $body['settings']);
 
 		$errors = [];
 		$input = $this->convert($body, self::fields, self::read_only, $errors);
@@ -296,6 +662,52 @@ class api_devices extends api_resource {
 			if (!preg_match('#^[a-z0-9_-]+/[A-Za-z0-9_.-]+$#', $input['device_template']) || !is_dir($template_dir . '/' . $input['device_template'])) {
 				$errors['device_template'] = "Unknown template. Use '<vendor>/<model>', for example 'yealink/t27g'.";
 			}
+		}
+
+		//the profile must be one the domain can use: its own or a global one
+		if (isset($input['device_profile_uuid']) && $input['device_profile_uuid'] !== '' && $input['device_profile_uuid'] !== ($before['device_profile_uuid'] ?? null)) {
+			$this->require_permission('device_profile_select');
+			$found = 0;
+			if (is_uuid($input['device_profile_uuid'])) {
+				$sql = "select count(*) from v_device_profiles ";
+				$sql .= "where (domain_uuid = :domain_uuid or domain_uuid is null) and device_profile_uuid = :device_profile_uuid ";
+				$found = (int)$this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'device_profile_uuid' => $input['device_profile_uuid']], 'column');
+			}
+			if ($found === 0) {
+				$errors['device_profile_uuid'] = 'Device profile not found.';
+			}
+		}
+		elseif (isset($input['device_profile_uuid']) && $input['device_profile_uuid'] === '' && !empty($before['device_profile_uuid'])) {
+			$this->require_permission('device_profile_select');
+		}
+
+		//the user must be an enabled user of the domain
+		if (isset($input['device_user_uuid']) && $input['device_user_uuid'] !== '' && $input['device_user_uuid'] !== ($before['device_user_uuid'] ?? null)) {
+			$found = 0;
+			if (is_uuid($input['device_user_uuid'])) {
+				$sql = "select count(*) from v_users ";
+				$sql .= "where domain_uuid = :domain_uuid and user_uuid = :user_uuid and user_enabled = true ";
+				$found = (int)$this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'user_uuid' => $input['device_user_uuid']], 'column');
+			}
+			if ($found === 0) {
+				$errors['device_user_uuid'] = 'User not found in this domain.';
+			}
+		}
+
+		//keys: a key without a vendor gets the device's vendor
+		$keys = null;
+		if ($has_keys) {
+			$vendor = !empty($input['device_vendor']) ? $input['device_vendor'] : ($before['device_vendor'] ?? '');
+			if ($vendor === '' || $vendor === null) {
+				$vendor = $this->vendor($input + ($before ?? []));
+			}
+			$keys = $this->keys_input($keys_body, 'device_key_', self::key_fields, ['device_key_uuid'], $vendor, false, $errors);
+		}
+
+		//settings
+		$settings = null;
+		if ($has_settings) {
+			$settings = $this->settings_input($settings_body, 'device_setting_', 'device_setting_subcategory', self::setting_fields, ['device_setting_uuid'], $errors);
 		}
 
 		//lines
@@ -321,7 +733,7 @@ class api_devices extends api_resource {
 		}
 
 		$this->stop_on_errors($errors);
-		return [$input, $lines];
+		return [$input, $lines, $keys, $settings];
 	}
 
 	/**
@@ -370,6 +782,21 @@ class api_devices extends api_resource {
 		$line['auth_id'] = $extension['extension'];
 		$line['password'] = $extension['password'];
 		return $line;
+	}
+
+	/**
+	 * Build the device_keys or device_settings records for database::save().
+	 */
+	private function child_records(string $device_uuid, array $rows, string $uuid_name): array {
+		$records = [];
+		foreach ($rows as $row) {
+			$record = $row;
+			$record[$uuid_name] = uuid();
+			$record['device_uuid'] = $device_uuid;
+			$record['domain_uuid'] = $this->domain_uuid;
+			$records[] = $record;
+		}
+		return $records;
 	}
 
 	/**

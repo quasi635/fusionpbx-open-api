@@ -174,6 +174,16 @@ abstract class api_resource {
 		}
 	}
 
+	/**
+	 * Escape a value for an attribute of dialplan xml. Like xml::sanitize()
+	 * it removes ${variables}, and it also escapes quotes, which
+	 * xml::sanitize() leaves in.
+	 */
+	protected function xml_attribute($value): string {
+		$value = preg_replace('/\$\{[^}]+\}/', '', (string)$value);
+		return htmlspecialchars($value, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+	}
+
 }
 
 ?>

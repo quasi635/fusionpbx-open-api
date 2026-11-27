@@ -11,13 +11,18 @@
  *
  * The part of the number in (brackets) is what is sent to the gateway, after
  * prefix_number. Set "emergency": true for 911 style routes so the
- * extension's emergency caller ID is used.
+ * extension's emergency caller ID is used. gateway_uuid_2 and gateway_uuid_3
+ * are tried in turn if the first gateway fails.
+ *
+ * Two other kinds of route, chosen with "route_type":
+ *   "bridge"   sends the call to a bridge (bridge_uuid) from the Bridges app
+ *   "transfer" sends the captured number back through the domain's dialplan
  *
  * Follows app/dialplan_outbound/dialplan_outbound_add.php. As in the GUI, a
  * route is two dialplans: one that marks the call as outbound, and the route
- * itself, which is the one this resource lists and addresses by uuid. A
- * route's gateway and expression cannot be changed; delete it and add a new
- * one. Alternate gateways, PIN numbers and non-gateway routes are not handled.
+ * itself, which is the one this resource lists and addresses by uuid. What a
+ * route matches and where it sends calls cannot be changed; delete it and add
+ * a new one. The GUI's enum, freetdm and xmpp route types are not handled.
  */
 class api_outbound_routes extends api_resource {
 
@@ -27,12 +32,17 @@ class api_outbound_routes extends api_resource {
 	const direction_name = 'call_direction-outbound';
 
 	const fields = [
+		'route_type' => ['string', null],
 		'gateway_uuid' => ['string', null],
+		'gateway_uuid_2' => ['string', null],
+		'gateway_uuid_3' => ['string', null],
+		'bridge_uuid' => ['string', 'bridge_view'],
 		'dialplan_expression' => ['string', null],
 		'prefix_number' => ['string', null],
 		'emergency' => ['boolean', null],
 		'limit' => ['integer', null],
 		'toll_allow' => ['string', null],
+		'pin_number' => ['string', null],
 		'dialplan_order' => ['integer', null],
 		'dialplan_enabled' => ['boolean', null],
 		'dialplan_description' => ['string', null],
@@ -82,34 +92,72 @@ class api_outbound_routes extends api_resource {
 		$this->require_permission('outbound_route_add');
 		$input = $this->input();
 
+		//what kind of route it is, and the fields that kind needs
+		$type = $input['route_type'] ?? 'gateway';
+		$required = ['gateway' => ['gateway_uuid', 'dialplan_expression'], 'bridge' => ['bridge_uuid', 'dialplan_expression'], 'transfer' => ['dialplan_expression']];
+		$not_allowed = ['gateway' => ['bridge_uuid'], 'bridge' => ['gateway_uuid', 'gateway_uuid_2', 'gateway_uuid_3'], 'transfer' => ['gateway_uuid', 'gateway_uuid_2', 'gateway_uuid_3', 'bridge_uuid', 'prefix_number', 'emergency']];
 		$errors = [];
-		foreach (['gateway_uuid', 'dialplan_expression'] as $name) {
+		foreach ($required[$type] as $name) {
 			if (!isset($input[$name]) || $input[$name] === '') {
 				$errors[$name] = 'Required.';
 			}
 		}
-		$this->stop_on_errors($errors);
-
-		//the gateway must be in this domain
-		$sql = "select gateway from v_gateways where domain_uuid = :domain_uuid and gateway_uuid = :gateway_uuid ";
-		$gateway_name = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'gateway_uuid' => $input['gateway_uuid']], 'column');
-		if (empty($gateway_name)) {
-			throw new api_exception(422, 'validation_failed', 'One or more fields are invalid.', ['gateway_uuid' => 'No gateway with this uuid in this domain.']);
+		foreach ($not_allowed[$type] as $name) {
+			if (isset($input[$name]) && $input[$name] !== '') {
+				$errors[$name] = "Not used when route_type is '$type'.";
+			}
 		}
+		$this->stop_on_errors($errors);
 
 		$expression = $input['dialplan_expression'];
 		$prefix = $input['prefix_number'] ?? '';
 		$emergency = ($input['emergency'] ?? 'false') === 'true';
 		$limit = $input['limit'] ?? '';
 		$toll_allow = $input['toll_allow'] ?? '';
+		$pin = $input['pin_number'] ?? '';
 		$order = $input['dialplan_order'] ?? '100';
 		$enabled = $input['dialplan_enabled'] ?? 'true';
 		$description = $input['dialplan_description'] ?? '';
 		$context = $this->domain_name;
-
-		//name the route after the gateway and the expression, as the GUI does
 		$label = filename_safe($expression);
-		$name = $gateway_name . '.' . ($label !== '' ? $label : 'route');
+		if ($label === '') {
+			$label = 'route';
+		}
+
+		//where the calls go, and the name of the route, as the GUI builds them
+		$bridges = [];
+		if ($type === 'gateway') {
+			foreach (['gateway_uuid', 'gateway_uuid_2', 'gateway_uuid_3'] as $name) {
+				if (!isset($input[$name]) || $input[$name] === '') {
+					continue;
+				}
+				//each gateway must be in this domain
+				$sql = "select gateway from v_gateways where domain_uuid = :domain_uuid and gateway_uuid = :gateway_uuid ";
+				$gateway_name = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'gateway_uuid' => $input[$name]], 'column');
+				if (empty($gateway_name)) {
+					throw new api_exception(422, 'validation_failed', 'One or more fields are invalid.', [$name => 'No gateway with this uuid in this domain.']);
+				}
+				if (empty($bridges)) {
+					$route_name = $gateway_name . '.' . $label;
+				}
+				$bridges[] = 'sofia/gateway/' . $input[$name] . '/' . $prefix . '$1';
+			}
+		}
+		elseif ($type === 'bridge') {
+			$sql = "select bridge_destination from v_bridges where domain_uuid = :domain_uuid and bridge_uuid = :bridge_uuid and bridge_enabled = true ";
+			$bridge_destination = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'bridge_uuid' => $input['bridge_uuid']], 'column');
+			if (empty($bridge_destination)) {
+				throw new api_exception(422, 'validation_failed', 'One or more fields are invalid.', ['bridge_uuid' => 'No enabled bridge with this uuid in this domain.']);
+			}
+			$bridges[] = $bridge_destination;
+			$route_name = 'bridge.' . $label;
+		}
+		else {
+			$bridges[] = '$1 XML ${domain_name}';
+			$route_name = 'transfer.' . $label;
+		}
+		$name = $route_name;
+
 		$sql = "select count(*) from v_dialplans where domain_uuid = :domain_uuid and app_uuid = :app_uuid and dialplan_name = :dialplan_name ";
 		if ((int)$this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'app_uuid' => self::app_uuid, 'dialplan_name' => $name], 'column') !== 0) {
 			throw new api_exception(409, 'conflict', "The outbound route '$name' already exists.");
@@ -121,7 +169,7 @@ class api_outbound_routes extends api_resource {
 			'domain_uuid' => $this->domain_uuid,
 			'dialplan_uuid' => $direction_uuid,
 			'app_uuid' => self::app_uuid,
-			'dialplan_name' => self::direction_name . (($description === '' && $label !== '') ? '.' . $label : ''),
+			'dialplan_name' => self::direction_name . ($description === '' ? '.' . $label : ''),
 			'dialplan_order' => '22',
 			'dialplan_continue' => 'true',
 			'dialplan_context' => $context,
@@ -138,29 +186,41 @@ class api_outbound_routes extends api_resource {
 		//the route
 		$caller_id = $emergency ? 'emergency' : 'outbound';
 		$limited = $limit !== '' ? 'true' : 'false';
+		$pin_enabled = $pin !== '' ? 'true' : 'false';
 		$rows = [['condition', '${user_exists}', 'false']];
 		if ($toll_allow !== '') {
 			$rows[] = ['condition', '${toll_allow}', $toll_allow];
 		}
 		$rows[] = ['condition', 'destination_number', $expression];
-		$rows[] = ['action', 'set', 'sip_h_accountcode=${accountcode}', 'false'];
+		if ($type !== 'transfer') {
+			$rows[] = ['action', 'set', 'sip_h_accountcode=${accountcode}', 'false'];
+		}
 		$rows[] = ['action', 'export', 'call_direction=outbound', 'true', 'true'];
 		$rows[] = ['action', 'unset', 'call_timeout'];
-		$rows[] = ['action', 'set', 'hangup_after_bridge=true'];
-		$rows[] = ['action', 'set', 'effective_caller_id_name=${' . $caller_id . '_caller_id_name}'];
-		$rows[] = ['action', 'set', 'effective_caller_id_number=${' . $caller_id . '_caller_id_number}'];
-		$rows[] = ['action', 'set', 'inherit_codec=true'];
-		$rows[] = ['action', 'set', 'ignore_display_updates=true'];
-		$rows[] = ['action', 'set', 'callee_id_number=$1'];
-		$rows[] = ['action', 'set', 'continue_on_fail=1,2,3,6,18,21,27,28,31,34,38,41,42,44,58,88,111,403,501,602,607,809'];
+		if ($type !== 'transfer') {
+			$rows[] = ['action', 'set', 'hangup_after_bridge=true'];
+			$rows[] = ['action', 'set', 'effective_caller_id_name=${' . $caller_id . '_caller_id_name}'];
+			$rows[] = ['action', 'set', 'effective_caller_id_number=${' . $caller_id . '_caller_id_number}'];
+			$rows[] = ['action', 'set', 'inherit_codec=true'];
+			$rows[] = ['action', 'set', 'ignore_display_updates=true'];
+			$rows[] = ['action', 'set', 'callee_id_number=$1'];
+			$rows[] = ['action', 'set', 'continue_on_fail=1,2,3,6,18,21,27,28,31,34,38,41,42,44,58,88,111,403,501,602,607,809'];
+		}
 		$rows[] = ['action', 'set', 'limit_max=' . $limit, $limited];
 		$rows[] = ['action', 'limit', 'hash ${domain_name} outbound ${limit_max} !USER_BUSY', $limited];
-		$rows[] = ['action', 'set', 'pin_number=', 'false'];
-		$rows[] = ['action', 'lua', 'pin_number.lua', 'false'];
+		//digits dialed before the number to reach an outside line, as in ^9(\d{10})$
+		$outbound_prefix = preg_replace('/^\^(\d{1,})\(.*/', '$1', $expression);
+		if ($outbound_prefix !== $expression) {
+			$rows[] = ['action', 'set', 'outbound_prefix=' . $outbound_prefix];
+		}
+		$rows[] = ['action', 'set', 'pin_number=' . $pin, $pin_enabled];
+		$rows[] = ['action', 'lua', 'pin_number.lua', $pin_enabled];
 		if (strlen($prefix) > 2) {
 			$rows[] = ['action', 'set', 'provider_prefix=' . $prefix];
 		}
-		$rows[] = ['action', 'bridge', 'sofia/gateway/' . $input['gateway_uuid'] . '/' . $prefix . '$1'];
+		foreach ($bridges as $bridge) {
+			$rows[] = ['action', $type === 'transfer' ? 'transfer' : 'bridge', $bridge];
+		}
 
 		$route_uuid = uuid();
 		$route = [
@@ -200,7 +260,7 @@ class api_outbound_routes extends api_resource {
 		$this->require_permission('outbound_route_edit');
 		$before = $this->find($id);
 		$input = $this->input();
-		foreach (['gateway_uuid', 'dialplan_expression', 'prefix_number', 'emergency', 'limit', 'toll_allow'] as $name) {
+		foreach (['route_type', 'gateway_uuid', 'gateway_uuid_2', 'gateway_uuid_3', 'bridge_uuid', 'dialplan_expression', 'prefix_number', 'emergency', 'limit', 'toll_allow', 'pin_number'] as $name) {
 			if (array_key_exists($name, $input)) {
 				throw new api_exception(422, 'validation_failed', "The '$name' field cannot be changed. Delete the route and add a new one.");
 			}
@@ -355,7 +415,7 @@ class api_outbound_routes extends api_resource {
 	private function present(array $row): array {
 		$row['dialplan_expression'] = $this->expression($row['dialplan_uuid']);
 		$sql = "select dialplan_detail_data from v_dialplan_details ";
-		$sql .= "where dialplan_uuid = :dialplan_uuid and dialplan_detail_tag = 'action' and dialplan_detail_type = 'bridge' ";
+		$sql .= "where dialplan_uuid = :dialplan_uuid and dialplan_detail_tag = 'action' and dialplan_detail_type in ('bridge', 'transfer') ";
 		$sql .= "and (dialplan_detail_enabled = true or dialplan_detail_enabled is null) ";
 		$sql .= "order by dialplan_detail_order asc ";
 		$bridges = $this->database->select($sql, ['dialplan_uuid' => $row['dialplan_uuid']], 'all');
@@ -376,8 +436,25 @@ class api_outbound_routes extends api_resource {
 		$errors = [];
 		$input = $this->convert($this->request->body, self::fields, self::read_only, $errors);
 
-		if (isset($input['gateway_uuid']) && $input['gateway_uuid'] !== '' && !is_uuid($input['gateway_uuid'])) {
-			$errors['gateway_uuid'] = 'Must be a UUID.';
+		foreach (['gateway_uuid', 'gateway_uuid_2', 'gateway_uuid_3', 'bridge_uuid'] as $name) {
+			if (isset($input[$name]) && $input[$name] !== '' && !is_uuid($input[$name])) {
+				$errors[$name] = 'Must be a UUID.';
+			}
+		}
+		if (isset($input['route_type']) && !in_array($input['route_type'], ['gateway', 'bridge', 'transfer'], true)) {
+			$errors['route_type'] = "Must be 'gateway', 'bridge' or 'transfer'.";
+		}
+		//a PIN callers must enter, or 'database' to check the PIN Numbers app
+		if (isset($input['pin_number']) && $input['pin_number'] !== '') {
+			if ($input['pin_number'] === 'database') {
+				$this->require_permission('outbound_route_pin_database');
+			}
+			elseif (ctype_digit($input['pin_number'])) {
+				$this->require_permission('outbound_route_pin_number');
+			}
+			else {
+				$errors['pin_number'] = "Must be digits, or 'database' to use the PIN Numbers app.";
+			}
 		}
 		if (isset($input['dialplan_expression']) && $input['dialplan_expression'] !== '') {
 			$expression = $input['dialplan_expression'];

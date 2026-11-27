@@ -3,11 +3,12 @@
 /**
  * /v1/domains
  *
- * Follows core/domains/domain_edit.php. Creating a domain also imports the
- * default dialplans and creates the recordings and voicemail directories.
+ * Follows core/domains/domain_edit.php and the domains class. Creating a
+ * domain also imports the default dialplans and creates the recordings and
+ * voicemail directories.
  *
- * Not supported: renaming a domain (the GUI rewrites dialplans, call records
- * and files on disk to do it) and deleting a domain. Use the GUI for those.
+ * Renaming and deleting change or remove everything a tenant has, so both
+ * are guarded: see update() and delete().
  */
 class api_domains extends api_resource {
 
@@ -115,29 +116,264 @@ class api_domains extends api_resource {
 
 	/**
 	 * PUT or PATCH /v1/domains/<uuid>
-	 * Changes domain_description and domain_enabled.
+	 * Changes domain_description and domain_enabled, and renames the domain
+	 * when domain_name is different.
 	 */
 	public function update(string $id): void {
 		$this->require_permission('domain_edit');
 		$before = $this->find($id);
 		$input = $this->input();
-
-		if (isset($input['domain_name']) && $input['domain_name'] !== $before['domain_name']) {
-			throw new api_exception(422, 'validation_failed', 'Renaming a domain is not supported by the API.');
+		if (array_key_exists('domain_name', $input) && $input['domain_name'] === $before['domain_name']) {
+			unset($input['domain_name']);
 		}
-		unset($input['domain_name']);
 		if (empty($input)) {
 			throw new api_exception(422, 'validation_failed', 'No fields to update.');
+		}
+		if (isset($input['domain_name'])) {
+			$this->check_rename($id, $before['domain_name'], $input['domain_name']);
 		}
 
 		$record = $input;
 		$record['domain_uuid'] = $id;
 		$this->save(['domains' => [$record]], self::app_name, self::app_uuid);
+		if (isset($input['domain_name'])) {
+			$this->rename($id, $before['domain_name'], $input['domain_name']);
+		}
 
 		$cache = new cache;
 		$cache->flush();
 
 		api_response::data($this->find($id));
+	}
+
+	/**
+	 * DELETE /v1/domains/<uuid>?confirm=<domain name>
+	 *
+	 * Deletes the domain and everything in it: extensions, devices,
+	 * voicemail, call records, dialplans, gateways, recordings and so on.
+	 * This cannot be undone. The domain's name must be sent in the "confirm"
+	 * parameter, and the caller's own domain cannot be deleted.
+	 */
+	public function delete(string $id): void {
+		$this->require_permission('domain_delete');
+		$row = $this->find($id);
+		$domain_name = $row['domain_name'];
+
+		if (($this->request->query['confirm'] ?? '') !== $domain_name) {
+			throw new api_exception(422, 'validation_failed', "Deleting a domain removes everything in it. To confirm, add '?confirm=" . $domain_name . "' to the request.");
+		}
+		if ($id === ($this->context['user_domain_uuid'] ?? null) || $id === $this->domain_uuid) {
+			throw new api_exception(409, 'conflict', 'The domain this request is working in, or the one the API user belongs to, cannot be deleted.');
+		}
+		if ((int)$this->database->select("select count(*) from v_domains", null, 'column') < 2) {
+			throw new api_exception(409, 'conflict', 'The only domain cannot be deleted.');
+		}
+
+		//stop the domain's gateways before their records go
+		$profiles = [];
+		if ($this->database->table_exists('v_gateways')) {
+			$gateways = $this->database->select("select gateway_uuid, profile from v_gateways where domain_uuid = :domain_uuid ", ['domain_uuid' => $id], 'all');
+			$event_socket = event_socket::create();
+			foreach (is_array($gateways) ? $gateways : [] as $gateway) {
+				$profile = preg_match('/^[A-Za-z0-9_-]+$/', (string)$gateway['profile']) ? $gateway['profile'] : 'external';
+				$profiles[$profile] = true;
+				if ($event_socket->is_connected() && is_uuid($gateway['gateway_uuid'])) {
+					event_socket::api('sofia profile ' . $profile . ' killgw ' . $gateway['gateway_uuid']);
+				}
+			}
+		}
+
+		//delete the domain's rows from every table that has a domain_uuid, as domains::delete() does
+		foreach ($this->domain_tables() as $table) {
+			$this->database->app_name = 'domain_settings';
+			$this->database->app_uuid = 'b31e723a-bf70-670c-a49b-470d2a232f71';
+			$this->database->execute("delete from " . $table . " where domain_uuid = :domain_uuid ", ['domain_uuid' => $id]);
+		}
+
+		//delete the domain
+		$this->delete_rows(['domains' => [['domain_uuid' => $id]]], [], self::app_name, self::app_uuid);
+		if ((int)$this->database->select("select count(*) from v_domains where domain_uuid = :domain_uuid ", ['domain_uuid' => $id], 'column') !== 0) {
+			throw new api_exception(500, 'delete_failed', "The domain's data was removed but the domain itself could not be deleted.");
+		}
+
+		//delete the domain's files
+		foreach ($this->domain_paths($domain_name) as $path) {
+			$this->remove_path($path);
+		}
+
+		//clear the cache and make the SIP profiles forget the gateways
+		$cache = new cache;
+		$cache->flush();
+		$event_socket = event_socket::create();
+		if ($event_socket->is_connected()) {
+			foreach (array_keys($profiles) as $profile) {
+				event_socket::api('sofia profile ' . $profile . ' rescan');
+			}
+		}
+
+		api_response::send(204);
+	}
+
+	/**
+	 * Stop unless the rename is safe to do.
+	 */
+	private function check_rename(string $id, string $old, string $new): void {
+		$sql = "select count(*) from v_domains where lower(domain_name) = :domain_name and domain_uuid <> :domain_uuid ";
+		if ((int)$this->database->select($sql, ['domain_name' => $new, 'domain_uuid' => $id], 'column') !== 0) {
+			throw new api_exception(409, 'conflict', "The domain '$new' already exists.");
+		}
+
+		//the rename replaces the old name wherever it appears in the domain's
+		//records, which would also change another domain's name that contains it
+		$sql = "select domain_name from v_domains where domain_uuid <> :domain_uuid and position(:old in domain_name) > 0 ";
+		$other = $this->database->select($sql, ['domain_uuid' => $id, 'old' => $old], 'column');
+		if (!empty($other)) {
+			throw new api_exception(409, 'conflict', "'$old' cannot be renamed through the API because its name is part of another domain's name ('$other'), and references to that domain would be changed too.");
+		}
+	}
+
+	/**
+	 * Replace the old domain name with the new one in the domain's records
+	 * and rename its directories, as core/domains/domain_edit.php does.
+	 */
+	private function rename(string $id, string $old, string $new): void {
+		//table => columns that hold the domain name
+		$tables = [
+			'v_dialplans' => ['dialplan_context', 'dialplan_xml'],
+			'v_dialplan_details' => ['dialplan_detail_data'],
+			'v_extensions' => ['user_context', 'accountcode', 'dial_domain'],
+			'v_ivr_menus' => ['ivr_menu_context', 'ivr_menu_greet_long', 'ivr_menu_greet_short'],
+			'v_ivr_menu_options' => ['ivr_menu_option_param'],
+			'v_ring_groups' => ['ring_group_context', 'ring_group_forward_destination', 'ring_group_timeout_data'],
+			'v_conference_sessions' => ['recording'],
+			'v_conference_centers' => ['conference_center_greeting'],
+			'v_call_center_queues' => ['queue_record_template'],
+			'v_call_center_agents' => ['agent_contact'],
+			'v_call_flows' => ['call_flow_data', 'call_flow_alternate_data', 'call_flow_context'],
+			'v_device_lines' => ['server_address', 'server_address_primary', 'server_address_secondary', 'outbound_proxy_primary', 'outbound_proxy_secondary'],
+		];
+		$parameters = ['old' => $old, 'new' => $new, 'domain_uuid' => $id];
+		foreach ($tables as $table => $columns) {
+			if (!$this->database->table_exists($table)) {
+				continue;
+			}
+			$sets = [];
+			foreach ($columns as $column) {
+				$sets[] = $column . " = replace(" . $column . ", :old, :new)";
+			}
+			$this->database->execute("update " . $table . " set " . implode(', ', $sets) . " where domain_uuid = :domain_uuid ", $parameters);
+		}
+
+		//destinations keep their actions and conditions as json
+		if ($this->database->table_exists('v_destinations')) {
+			$sql = "update v_destinations set ";
+			$sql .= "destination_data = replace(destination_data, :old, :new), ";
+			$sql .= "destination_alternate_data = replace(destination_alternate_data, :old, :new), ";
+			$sql .= "destination_conditions = replace(destination_conditions::text, :old, :new)::json, ";
+			$sql .= "destination_actions = replace(destination_actions::text, :old, :new)::json ";
+			$sql .= "where domain_uuid = :domain_uuid ";
+			$this->database->execute($sql, $parameters);
+		}
+
+		//call records
+		if ($this->database->table_exists('v_xml_cdr')) {
+			$this->database->execute("update v_xml_cdr set domain_name = :new where domain_uuid = :domain_uuid and domain_name = :old ", $parameters);
+			$this->database->execute("update v_xml_cdr set context = :new where domain_uuid = :domain_uuid and context = :old ", $parameters);
+		}
+
+		//directories and files named after the domain
+		$new_paths = $this->domain_paths($new);
+		foreach ($this->domain_paths($old) as $key => $path) {
+			if (file_exists($path) && !file_exists($new_paths[$key]) && !@rename($path, $new_paths[$key])) {
+				error_log('api: unable to rename ' . $path);
+			}
+		}
+	}
+
+	/**
+	 * The directories and files FusionPBX keeps for a domain.
+	 */
+	private function domain_paths(string $domain_name): array {
+		//the name comes from the database; make sure it cannot leave the base directories
+		if (!preg_match('/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/i', $domain_name) || strpos($domain_name, '..') !== false) {
+			return [];
+		}
+		$paths = [];
+		$voicemail = $this->settings->get('switch', 'voicemail');
+		if (!empty($voicemail)) {
+			$paths['voicemail'] = $voicemail . '/default/' . $domain_name;
+		}
+		$storage = $this->settings->get('switch', 'storage');
+		if (!empty($storage)) {
+			$paths['fax'] = $storage . '/fax/' . $domain_name;
+		}
+		$recordings = $this->settings->get('switch', 'recordings');
+		if (!empty($recordings)) {
+			$paths['recordings'] = $recordings . '/' . $domain_name;
+		}
+		$dialplan = $this->settings->get('switch', 'dialplan');
+		if (!empty($dialplan)) {
+			$paths['dialplan'] = $dialplan . '/' . $domain_name;
+			$paths['dialplan_xml'] = $dialplan . '/' . $domain_name . '.xml';
+			$paths['public'] = $dialplan . '/public/' . $domain_name;
+			$paths['public_xml'] = $dialplan . '/public/' . $domain_name . '.xml';
+		}
+		$extensions = $this->settings->get('switch', 'extensions');
+		if (!empty($extensions)) {
+			$paths['extensions'] = $extensions . '/' . $domain_name;
+			$paths['extensions_xml'] = $extensions . '/' . $domain_name . '.xml';
+		}
+		return $paths;
+	}
+
+	/**
+	 * Delete a file, or a directory with everything in it.
+	 */
+	private function remove_path(string $path): void {
+		if (is_link($path) || is_file($path)) {
+			@unlink($path);
+			return;
+		}
+		if (!is_dir($path)) {
+			return;
+		}
+		foreach (scandir($path) ?: [] as $entry) {
+			if ($entry !== '.' && $entry !== '..') {
+				$this->remove_path($path . '/' . $entry);
+			}
+		}
+		if (!@rmdir($path)) {
+			error_log('api: unable to remove ' . $path);
+		}
+	}
+
+	/**
+	 * Every table that has a domain_uuid column, from the installed apps'
+	 * app_config.php files, except v_domains.
+	 */
+	private function domain_tables(): array {
+		$apps = [];
+		$x = 0;
+		foreach (glob(dirname(__DIR__, 4) . '/*/*/app_config.php') ?: [] as $config_path) {
+			include $config_path;
+			$x++;
+		}
+		$tables = [];
+		foreach ($apps as $app) {
+			foreach ($app['db'] ?? [] as $row) {
+				$table = is_array($row['table']['name'] ?? null) ? ($row['table']['name']['text'] ?? '') : ($row['table']['name'] ?? '');
+				if (!preg_match('/^v_[a-z0-9_]+$/', (string)$table) || $table === 'v_domains') {
+					continue;
+				}
+				foreach ($row['fields'] ?? [] as $field) {
+					$name = is_array($field['name'] ?? null) ? ($field['name']['text'] ?? '') : ($field['name'] ?? '');
+					if ($name === 'domain_uuid' && $this->database->table_exists($table)) {
+						$tables[$table] = true;
+					}
+				}
+			}
+		}
+		return array_keys($tables);
 	}
 
 	/**
