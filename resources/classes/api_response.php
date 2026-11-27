@@ -39,6 +39,40 @@ class api_response {
 	}
 
 	/**
+	 * Send a file and stop.
+	 *
+	 * @param string $path         The file on disk; the caller has checked it may be sent
+	 * @param string $content_type For example audio/wav
+	 * @param string $filename     The name the client should save it as
+	 */
+	public static function file(string $path, string $content_type, string $filename): void {
+		if (!is_file($path) || !is_readable($path)) {
+			self::error(404, 'not_found', 'File not found.');
+		}
+		$filename = preg_replace('/[^A-Za-z0-9._ -]/', '_', basename($filename));
+		while (ob_get_level() > 0) {
+			ob_end_clean();
+		}
+		http_response_code(200);
+		header('Cache-Control: no-store');
+		header('Content-Type: ' . $content_type);
+		header('Content-Length: ' . filesize($path));
+		header('Content-Disposition: attachment; filename="' . $filename . '"');
+		header('X-Content-Type-Options: nosniff');
+		readfile($path);
+		exit;
+	}
+
+	/**
+	 * The content type for an audio file extension, or null when the
+	 * extension is not an audio type the API serves or accepts.
+	 */
+	public static function audio_type(string $extension): ?string {
+		$types = ['wav' => 'audio/wav', 'mp3' => 'audio/mpeg', 'ogg' => 'audio/ogg'];
+		return $types[strtolower($extension)] ?? null;
+	}
+
+	/**
 	 * Send an error.
 	 */
 	public static function error(int $status, string $code, string $message, array $details = []): void {

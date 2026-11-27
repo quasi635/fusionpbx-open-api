@@ -16,6 +16,8 @@ Phones
 
 - [Extensions](#extensions)
 - [Voicemails](#voicemails)
+- [Voicemail messages](#voicemail-messages)
+- [Voicemail greetings](#voicemail-greetings)
 - [Devices](#devices)
 - [Device profiles](#device-profiles)
 
@@ -24,10 +26,13 @@ Calls in and out
 - [Gateways](#gateways) (trunks)
 - [Outbound routes](#outbound-routes)
 - [Destinations](#destinations) (inbound numbers)
+- [Call block](#call-block)
+- [Bridges](#bridges)
 
 Call handling
 
 - [Ring groups](#ring-groups)
+- [Paging groups](#paging-groups)
 - [IVR menus](#ivr-menus)
 - [Time conditions](#time-conditions)
 - [Call flows](#call-flows)
@@ -38,11 +43,19 @@ Call handling
 - [Call center queues](#call-center-queues)
 - [Call center agents](#call-center-agents)
 
+Audio
+
+- [Recordings](#recordings)
+- [Music on hold](#music-on-hold)
+- [Phrases](#phrases)
+
 Live calls and history
 
 - [Call records](#call-records)
+- [Call recordings](#call-recordings)
 - [Active calls](#active-calls)
 - [Calls](#calls) (click to call)
+- [Call broadcasts](#call-broadcasts)
 
 Other
 
@@ -115,6 +128,36 @@ another domain gives `404`.
 - Read-only fields are ignored if sent, so a fetched record can be edited
   and sent back.
 - An unknown field name is an error (`422`).
+
+### Files
+
+Some resources hold audio. Their sections say which.
+
+**Upload** with a `multipart/form-data` POST: the file goes in a part named
+`file`, and the record's JSON fields go in a part named `data`.
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/recordings?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -F 'data={"recording_name": "Main greeting"}' \
+  -F file=@greeting.wav
+```
+
+Uploads are POST only. Accepted types are `wav`, `mp3` and `ogg` unless a
+section says otherwise. The largest accepted file is set by the server's PHP
+`upload_max_filesize` and `post_max_size` settings and nginx
+`client_max_body_size`; a larger one gives `413 file_too_large`.
+
+**Download** with a GET on a sub-path of the record, usually `/file`. The
+response is the audio itself, not JSON:
+
+```sh
+curl "https://pbx.example.com/app/api/v1/recordings/<uuid>/file?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" -o greeting.wav
+```
+
+A few resources also have actions as POST sub-paths, such as
+`/v1/call_broadcasts/{uuid}/start`.
 
 ### Field types
 
@@ -191,10 +234,12 @@ Advanced > Database Transactions under the key's user.
 | --- | --- | --- |
 | `400` | `invalid_json` | The body is not a JSON object |
 | `400` | `invalid_parameter` | A query parameter is malformed |
+| `400` | `invalid_upload` | A file part is missing or was not received |
 | `401` | `unauthorized` | Missing, wrong or disabled API key, or address not allowed |
 | `403` | `forbidden` | The user lacks a permission; the message names it |
 | `404` | `not_found` | Unknown path, version or record, or a record in another domain |
 | `405` | `method_not_allowed` | The resource does not support the method |
+| `413` | `file_too_large` | The uploaded file is larger than the server accepts |
 | `409` | `conflict` | The number, name or address is already in use, or the record is still referenced |
 | `409` | `limit_reached` | The domain's limit for this resource (a FusionPBX `limit` setting) is reached |
 | `409` | `unsupported` | The server's configuration is not supported for this action |
@@ -483,7 +528,8 @@ are not changed.
 
 ## Extensions
 
-A SIP account that a phone registers as. Permission prefix: `extension_`.
+A SIP account that a phone registers as, with its call forward, follow me
+and do not disturb settings. Permission prefix: `extension_`.
 
 | Method | Path | Permission |
 | --- | --- | --- |
@@ -531,12 +577,72 @@ Extra list parameter: `enabled=true` or `enabled=false`.
 | `description` | string | | |
 | `user_uuids` | list | `extension_user_edit` | UUIDs of [users](#users) in the domain who own the extension in the GUI. Replaced as a whole when sent. |
 
-Read-only: `extension_uuid`, `domain_uuid`, `do_not_disturb`,
-`forward_all_enabled`, `forward_all_destination`, `forward_busy_enabled`,
-`forward_busy_destination`, `forward_no_answer_enabled`,
-`forward_no_answer_destination`, `forward_user_not_registered_enabled`,
-`forward_user_not_registered_destination`, `follow_me_enabled`,
-`follow_me_uuid`, `insert_date`, `update_date`.
+Read-only: `extension_uuid`, `domain_uuid`, `follow_me_uuid`, `insert_date`,
+`update_date`.
+
+### Call forward, follow me and do not disturb fields
+
+These are the settings of the GUI's Call Forward page. They can be sent on
+create and on update, next to the fields above.
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `do_not_disturb` | boolean | `do_not_disturb` | |
+| `forward_all_enabled` | boolean | `call_forward` | Forward every call |
+| `forward_all_destination` | number | `call_forward` | |
+| `forward_busy_enabled` | boolean | `call_forward` | Forward when busy |
+| `forward_busy_destination` | number | `call_forward` | |
+| `forward_no_answer_enabled` | boolean | `call_forward` | Forward when not answered |
+| `forward_no_answer_destination` | number | `call_forward` | |
+| `forward_user_not_registered_enabled` | boolean | `call_forward` | Forward when no phone is registered |
+| `forward_user_not_registered_destination` | number | `call_forward` | |
+| `follow_me_enabled` | boolean | `follow_me` | |
+| `follow_me` | object | `follow_me` | See [Follow me fields](#follow-me-fields). Returned when one extension is fetched, created or updated; not in lists. `null` until follow me has been set up. |
+
+- A *number* is a string of 1 to 64 digits; `*` is also allowed. Anything
+  else (`+`, spaces, dashes, letters) is rejected with `422`; the GUI removes
+  such characters instead. `""` or `null` clears a destination.
+- A destination cannot be the extension's own number or alias.
+- Destinations are not checked against the extensions of the domain and may
+  be external numbers, as in the GUI. The extension's `toll_allow` is applied
+  by FreeSWITCH when the forwarded call is placed.
+- A forward can only be enabled when it has a destination, sent in the same
+  request or stored already. A destination cannot be cleared while its
+  forward stays enabled.
+- `do_not_disturb`, `forward_all_enabled` and `follow_me_enabled` exclude
+  each other. Turning one on turns the other two off. Turning on more than
+  one in a single request gives `422`.
+- The permission in the table is needed, in addition to `extension_edit`
+  (or `extension_add`), only for a value that changes. A field sent with the
+  value it already has is ignored, so a fetched record can still be edited
+  and sent back. A boolean that was never set (`null`) counts as `false`.
+- The other settings that are switched off by the rule above need no
+  permission of their own.
+
+### Follow me fields
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `cid_name_prefix` | string | `follow_me_cid_name_prefix` | At most 64 characters: letters, digits, spaces and `_ . : # * + ( ) & / -` |
+| `cid_number_prefix` | string | `follow_me_cid_number_prefix` | Same rules |
+| `ignore_busy` | boolean | `follow_me_ignore_busy` | Default `false` |
+| `destinations` | list | | Replaced as a whole when sent. At most 5, or the `follow_me` > `max_destinations` setting. Called in list order. |
+
+Every change inside `follow_me` needs the `follow_me` permission; the
+permissions in the table are needed in addition, for a value that changes.
+Fields of the object that are not sent keep their value.
+
+Each destination:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `destination_number` | number | Required. An extension or an external number; same rules as a forward destination. |
+| `delay` | integer | Seconds before this destination rings, 0 to 100. Default `0`. |
+| `timeout` | integer | Seconds it rings, 0 to 100. Default `30`, or the `follow_me` > `timeout` setting. |
+| `prompt` | boolean | Ask the person who answers to confirm the call. Default `false`. Sending a list that has a `true` needs `follow_me_prompt`. |
+
+`follow_me_enabled` can only be `true` while there is at least one
+destination; the list cannot be emptied while follow me stays enabled.
 
 ### Create
 
@@ -572,6 +678,11 @@ voicemail box with its PIN:
   "data": {
     "extension_uuid": "c0a8f5d2-3b1e-4c57-8a0f-5d7e2b9a6c11",
     "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "follow_me_uuid": null,
+    "do_not_disturb": null,
+    "forward_all_enabled": null,
+    "forward_all_destination": null,
+    "follow_me_enabled": null,
     "extension": "101",
     "number_alias": null,
     "password": "h7Kq!2mZ9pX@4vLs8TbW",
@@ -587,6 +698,8 @@ voicemail box with its PIN:
     "extension_type": "default",
     "enabled": true,
     "description": null,
+    "user_uuids": [],
+    "follow_me": null,
     "voicemail": {
       "voicemail_uuid": "5e0d7c1a-92b4-4f6e-b3a8-1d2c3e4f5a6b",
       "voicemail_id": "101",
@@ -596,7 +709,7 @@ voicemail box with its PIN:
 }
 ```
 
-(The response contains every field in the table; some are left out above.)
+(The response contains every field in the tables; some are left out above.)
 
 ### List
 
@@ -606,7 +719,9 @@ curl "https://pbx.example.com/app/api/v1/extensions?domain_uuid=$DOMAIN&search=f
 ```
 
 `search` matches `extension`, `number_alias`, `effective_caller_id_name` and
-`description`.
+`description`. List rows carry the call forward, do not disturb and
+`follow_me_enabled` fields but not the `follow_me` object; fetch one
+extension for that.
 
 ### Update
 
@@ -619,6 +734,73 @@ curl -X PATCH "https://pbx.example.com/app/api/v1/extensions/c0a8f5d2-3b1e-4c57-
 Changing `password` also updates the password on the device lines that use
 the extension. The voicemail box is not changed through this endpoint; use
 [Voicemails](#voicemails).
+
+Forward every call to another number (this also turns off do not disturb
+and follow me):
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/extensions/c0a8f5d2-3b1e-4c57-8a0f-5d7e2b9a6c11?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"forward_all_enabled": true, "forward_all_destination": "15105550123"}'
+```
+
+Set up follow me: ring extension 102 at once and a mobile after 10 seconds.
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/extensions/c0a8f5d2-3b1e-4c57-8a0f-5d7e2b9a6c11?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{
+    "follow_me_enabled": true,
+    "follow_me": {
+      "cid_name_prefix": "FM",
+      "ignore_busy": false,
+      "destinations": [
+        {"destination_number": "102", "delay": 0, "timeout": 30},
+        {"destination_number": "15105550123", "delay": 10, "timeout": 20, "prompt": true}
+      ]
+    }
+  }'
+```
+
+`200` (other fields left out):
+
+```json
+{
+  "data": {
+    "extension_uuid": "c0a8f5d2-3b1e-4c57-8a0f-5d7e2b9a6c11",
+    "follow_me_uuid": "9d2f6a41-0c3b-4e7d-8f15-6a7b8c9d0e1f",
+    "do_not_disturb": false,
+    "forward_all_enabled": false,
+    "forward_all_destination": "15105550123",
+    "follow_me_enabled": true,
+    "extension": "101",
+    "follow_me": {
+      "cid_name_prefix": "FM",
+      "cid_number_prefix": null,
+      "ignore_busy": false,
+      "destinations": [
+        {"destination_number": "102", "delay": 0, "timeout": 30, "prompt": false},
+        {"destination_number": "15105550123", "delay": 10, "timeout": 20, "prompt": true}
+      ]
+    }
+  }
+}
+```
+
+- A request whose call forward, follow me and do not disturb values are all
+  the ones already stored, and that changes nothing else, returns `200` with
+  the record and saves nothing.
+- `"follow_me": null` is ignored. Follow me settings are not removed by an
+  update; turn follow me off with `"follow_me_enabled": false`. They are
+  removed when the extension is deleted.
+- After a change to these settings the directory cache of the extension is
+  cleared. A change of `do_not_disturb` sends the presence event that
+  switches the DND lamp on phones that watch the extension. When the
+  `device` > `feature_sync` setting is on, the phone is sent the new forward
+  and DND state, as in the GUI. A failure to reach FreeSWITCH for these does
+  not fail the request.
+- Not done here: the GUI's Call Forward page has no rule that limits
+  forwarding to internal numbers, and neither has the API.
 
 ### Delete
 
@@ -693,6 +875,277 @@ curl -X PATCH "https://pbx.example.com/app/api/v1/voicemails/5e0d7c1a-92b4-4f6e-
 
 `search` on the list matches `voicemail_id`, `voicemail_mail_to` and
 `voicemail_description`.
+
+---
+
+## Voicemail messages
+
+The messages left in voicemail boxes: list, fetch, download the audio, mark
+as saved or new, and delete. Messages are created by callers, not by the API.
+Permission prefix: `voicemail_message_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/voicemail_messages` | `voicemail_message_view` |
+| `GET` | `/v1/voicemail_messages/{uuid}` | `voicemail_message_view` |
+| `GET` | `/v1/voicemail_messages/{uuid}/file` | `voicemail_message_view` |
+| `PUT`/`PATCH` | `/v1/voicemail_messages/{uuid}` | `voicemail_message_view` |
+| `DELETE` | `/v1/voicemail_messages/{uuid}` | `voicemail_message_delete` |
+
+`{uuid}` is the `voicemail_message_uuid`.
+
+The same rule as the Voicemail Messages page decides which boxes a user gets:
+
+- A user gets the boxes of the extensions assigned to them (Accounts >
+  Extensions > Users): the box whose number is the extension's number alias
+  when that is numeric, otherwise the extension number.
+- A user with `voicemail_delete` gets every box of the domain. (On the GUI
+  page such a user has to name the box; the API also lists across all boxes.)
+- A message in any other box, or in another domain, gives `404`.
+
+Marking a message needs only `voicemail_message_view`, as in the GUI, which
+has no separate edit permission for messages.
+
+### List parameters
+
+All are optional. `search` is not supported, and an unknown parameter gives
+`400 invalid_parameter`.
+
+| Parameter | Notes |
+| --- | --- |
+| `voicemail_uuid` | Messages of this box only (see [Voicemails](#voicemails)). `404` if the box is not one the user may see. Without it: every box the user may see. |
+| `status` | `new`, `saved` or `deleted` |
+| `start` | Messages left at or after this time. ISO 8601, as for [Call records](#call-records): `2026-11-27`, `2026-11-27T09:00:00Z`. Without an offset the domain's time zone is used. |
+| `end` | Messages left at or before this time |
+| `order` | `desc` (default, newest first) or `asc`, by the time the message was left |
+| `limit` | 1 to 500, default `50` |
+| `offset` | Default `0` |
+
+### Fields
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `message_status` | string | | `new` or `saved`. The only writable field. A message removed from the phone menu while the deletion queue is in use reads `deleted`; that value cannot be set. |
+
+Read-only:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `voicemail_message_uuid` | string | |
+| `domain_uuid` | string | |
+| `voicemail_uuid` | string | The box |
+| `voicemail_id` | string | The box number |
+| `created_epoch` | integer | When the message was left, Unix time |
+| `created_date` | string | The same as a timestamp |
+| `read_epoch` | integer or `null` | As stored. FusionPBX does not maintain it when a message is marked saved; use `message_status`. |
+| `caller_id_name`, `caller_id_number` | string | |
+| `message_length` | integer | Seconds |
+| `message_priority` | string or `null` | |
+| `message_transcription` | string or `null` | The transcription text, if the message was transcribed |
+| `file_exists` | boolean | Whether the audio can be downloaded |
+| `file_type` | string or `null` | `wav` or `mp3` (`ogg` is also possible for audio held in the database) |
+| `file_size` | integer or `null` | Bytes; `null` when the audio is in the database |
+| `file_storage` | string or `null` | `file` (in the box's directory) or `database` (when the `voicemail > storage_type` setting is `base64`) |
+
+The audio is never part of a JSON response.
+
+### Example
+
+```sh
+curl "https://pbx.example.com/app/api/v1/voicemail_messages?domain_uuid=$DOMAIN&voicemail_uuid=5e0d7c1a-92b4-4f6e-b3a8-1d2c3e4f5a6b&status=new" \
+  -H "Authorization: Bearer $KEY"
+```
+
+```json
+{
+  "data": [
+    {
+      "voicemail_message_uuid": "0c4f6a52-7b1e-4c0d-9d55-3a8e2b7f6c11",
+      "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+      "voicemail_uuid": "5e0d7c1a-92b4-4f6e-b3a8-1d2c3e4f5a6b",
+      "voicemail_id": "101",
+      "created_epoch": 1795809820,
+      "created_date": "2026-11-27 20:03:40+00",
+      "read_epoch": null,
+      "caller_id_name": "Jane Doe",
+      "caller_id_number": "19165550100",
+      "message_length": 23,
+      "message_status": "new",
+      "message_priority": null,
+      "message_transcription": null,
+      "file_exists": true,
+      "file_type": "wav",
+      "file_size": 368684,
+      "file_storage": "file"
+    }
+  ],
+  "meta": {"total": 1, "limit": 50, "offset": 0}
+}
+```
+
+### Download
+
+```sh
+curl "https://pbx.example.com/app/api/v1/voicemail_messages/0c4f6a52-7b1e-4c0d-9d55-3a8e2b7f6c11/file?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" -o message.wav
+```
+
+The response is the audio (`audio/wav`, `audio/mpeg` or `audio/ogg`), named
+`msg_<uuid>.<type>`. `404` if the message has no audio.
+
+In the GUI, playing or downloading a message marks it as saved. The API
+does not, so that fetching audio (for a backup, say) leaves the phone's
+message waiting light alone. Add `mark_saved=true` to get the GUI's
+behaviour: the message becomes `saved` and the message waiting indicator is
+updated before the audio is sent.
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/voicemail_messages/0c4f6a52-7b1e-4c0d-9d55-3a8e2b7f6c11?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"message_status": "saved"}'
+```
+
+`saved` marks the message as listened to; `new` makes it a new message
+again. The response is the message. The message waiting indicator of the
+box's phones is updated afterwards.
+
+### Delete
+
+Removes the message, its audio file and any recorded intro, then updates the
+message waiting indicator. `204`, no body.
+
+Not available through the API: resending the notification email,
+transcribing a message, and downloading a message's recorded intro.
+
+---
+
+## Voicemail greetings
+
+The recorded greetings of a voicemail box, and which one the box plays. A
+box can have up to nine, numbered 1 to 9; with none selected it plays the
+default greeting. This resource holds audio (see [Files](#files)).
+Permission prefix: `voicemail_greeting_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/voicemail_greetings?voicemail_uuid={uuid}` | `voicemail_greeting_view` |
+| `GET` | `/v1/voicemail_greetings/{uuid}` | `voicemail_greeting_view` |
+| `GET` | `/v1/voicemail_greetings/{uuid}/file` | `voicemail_greeting_view`, and `voicemail_greeting_play` or `voicemail_greeting_download` |
+| `POST` | `/v1/voicemail_greetings` | `voicemail_greeting_view` and `voicemail_greeting_upload` |
+| `PUT`/`PATCH` | `/v1/voicemail_greetings/{uuid}` | `voicemail_greeting_view`; see the fields |
+| `DELETE` | `/v1/voicemail_greetings/{uuid}` | `voicemail_greeting_view` and `voicemail_greeting_delete` |
+
+`{uuid}` in the path is the `voicemail_greeting_uuid`. The list needs the
+box: `voicemail_uuid` is required (`400` without it), from
+[Voicemails](#voicemails).
+
+As on the Voicemail Greetings page, a user needs `voicemail_view`, or the
+box must belong to an extension assigned to them (the box whose number is
+the extension's number alias when that is numeric, otherwise the extension
+number). A greeting of any other box, or of another domain, gives `404`.
+
+### Fields
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `greeting_name` | string | `voicemail_greeting_edit` (update) | Default on upload: `Greeting <number>`. Cannot be emptied. Apostrophes are removed. |
+| `greeting_description` | string | `voicemail_greeting_edit` (update) | |
+| `selected` | boolean | | Whether this is the greeting the box plays. `true` selects it; `false` on the selected greeting puts the box back on the default greeting. On upload the default is `true`, as in the GUI. |
+| `voicemail_uuid` | string | | Upload only, required: the box |
+| `greeting_id` | integer | | Upload only, optional: the greeting number, 1 to 9. Default: the lowest free number. |
+
+Read-only:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `voicemail_greeting_uuid` | string | |
+| `domain_uuid` | string | |
+| `voicemail_uuid` | string | The box |
+| `voicemail_id` | string | The box number |
+| `greeting_id` | integer | The greeting number callers and the phone menu use |
+| `greeting_filename` | string | `greeting_<number>.<type>` |
+| `file_exists` | boolean | Whether the audio can be downloaded |
+| `file_type` | string or `null` | `wav`, `mp3` or `ogg` |
+| `file_size` | integer or `null` | Bytes; `null` when the audio is in the database |
+| `file_storage` | string or `null` | `file` (in the box's directory) or `database` (when the `voicemail > storage_type` setting is `base64`) |
+| `insert_date`, `update_date` | string | |
+
+### Create
+
+A `multipart/form-data` POST with the audio in `file` (`wav`, `mp3` or
+`ogg`) and the fields in `data`.
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/voicemail_greetings?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -F 'data={"voicemail_uuid": "5e0d7c1a-92b4-4f6e-b3a8-1d2c3e4f5a6b", "greeting_name": "Holiday hours"}' \
+  -F file=@holiday.wav
+```
+
+```json
+{
+  "data": {
+    "voicemail_greeting_uuid": "a41d0c7e-5b0f-4e8a-8a36-9d2f1c6b7e05",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "voicemail_uuid": "5e0d7c1a-92b4-4f6e-b3a8-1d2c3e4f5a6b",
+    "voicemail_id": "101",
+    "greeting_id": 1,
+    "greeting_name": "Holiday hours",
+    "greeting_description": null,
+    "greeting_filename": "greeting_1.wav",
+    "selected": true,
+    "file_exists": true,
+    "file_type": "wav",
+    "file_size": 412044,
+    "file_storage": "file",
+    "insert_date": "2026-11-27 20:03:40.551000+00",
+    "update_date": null
+  }
+}
+```
+
+- The file is stored as `greeting_<number>.<type>` in the box's directory,
+  whatever its name was. With the `base64` storage type it is also stored in
+  the database.
+- The new greeting becomes the one the box plays, unless `"selected": false`
+  is sent.
+- A number is free when no greeting of the box has it and no
+  `greeting_<number>` file exists. A `greeting_id` that is taken gives
+  `409 conflict`; a box that already has nine greetings, or no free number,
+  gives `409 limit_reached`.
+- Use `wav` where you can: with the `base64` storage type FusionPBX plays a
+  greeting as wav, and so does the phone menu for choosing a greeting.
+- A box whose number is not digits only cannot have greetings (`422`).
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/voicemail_greetings/a41d0c7e-5b0f-4e8a-8a36-9d2f1c6b7e05?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"selected": true}'
+```
+
+Selecting a greeting only needs `voicemail_greeting_view`, as in the GUI;
+changing the name or description needs `voicemail_greeting_edit`. Selecting
+one greeting unselects the box's previous one. The audio cannot be replaced:
+delete the greeting and upload a new one.
+
+### Download
+
+```sh
+curl "https://pbx.example.com/app/api/v1/voicemail_greetings/a41d0c7e-5b0f-4e8a-8a36-9d2f1c6b7e05/file?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" -o greeting.wav
+```
+
+### Delete
+
+Removes the greeting and its file. If the box was playing it, the box goes
+back to the default greeting. `204`, no body.
+
+Not available through the API: creating a greeting from text (text to
+speech) and transcribing a greeting.
 
 ---
 
@@ -1504,6 +1957,251 @@ carrier, the usage flags) are dropped from the dialplan by an API update.
 
 ---
 
+## Call block
+
+A call block entry stops calls from a number or caller ID name (inbound), or
+to a number (outbound), for the whole domain or for one extension, and says
+what happens to such a call. An entry made through the API always belongs to
+the current domain. Permission prefix: `call_block_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/call_block` | `call_block_view` |
+| `GET` | `/v1/call_block/{uuid}` | `call_block_view` |
+| `POST` | `/v1/call_block` | `call_block_add` |
+| `PUT`/`PATCH` | `/v1/call_block/{uuid}` | `call_block_edit` |
+| `DELETE` | `/v1/call_block/{uuid}` | `call_block_delete` |
+
+`GET /v1/call_block` accepts `search` (name, direction, number, action,
+description).
+
+Users without the `call_block_extension` permission only work with the
+entries of the extensions assigned to them: other entries are not listed and
+give `404`, `extension_uuid` must be one of their extensions (on a create it
+defaults to their first extension), and a user with no extension gets `403`
+on a create or update.
+
+Global entries (for all domains) and blocking straight from the recent calls
+list are not handled.
+
+### Fields
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `call_block_direction` | string | | `inbound` (default) or `outbound` |
+| `extension_uuid` | string | `call_block_extension` for any extension or none | The extension the entry is for; an enabled extension of the domain. Empty or `null`: all extensions. |
+| `call_block_name` | string | | The caller ID name to match |
+| `call_block_country_code` | string | | 1 to 6 digits |
+| `call_block_number` | string | | 1 to 32 digits, no `+` or punctuation. The caller's number for `inbound`, the dialed number for `outbound`. |
+| `call_block_action` | string | see below | What happens to the call. Default `reject`. |
+| `call_block_enabled` | boolean | | Default `true` |
+| `call_block_description` | string | | |
+
+`call_block_number`, `call_block_name` or both are required. A call matches
+when its number is the entry's number, with or without the country code and
+a leading `+`, or (for an entry without a name) starts with it.
+
+`call_block_action` is one of:
+
+| Value | Permission | Meaning |
+| --- | --- | --- |
+| `reject` | | Answer with SIP 600 |
+| `busy` | | Answer with SIP 486 |
+| `hold` | | Play music on hold |
+| `extension:<extension>` | `call_block_extension` | Send to an enabled extension of the domain |
+| `ivr:<ivr menu extension>` | `call_block_ivr` | Send to an IVR menu of the domain |
+| `ring_group:<ring group extension>` | `call_block_ring_group` | Send to a ring group of the domain |
+| `voicemail:<voicemail id>` | `call_block_voicemail` | Send to an enabled voicemail box of the domain |
+
+Read-only: `call_block_uuid`, `domain_uuid`, `extension` (the number of
+`extension_uuid`), `call_block_app` and `call_block_data` (the two halves of
+`call_block_action`, as stored), `call_block_count` (how many calls were
+blocked), `date_added` (Unix time of the last save), `insert_date`,
+`update_date`.
+
+### Create
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/call_block?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"call_block_country_code": "1", "call_block_number": "5551234567",
+       "call_block_action": "reject", "call_block_description": "robocaller"}'
+```
+
+`201`
+
+```json
+{
+  "data": {
+    "call_block_uuid": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "call_block_direction": "inbound",
+    "extension_uuid": null,
+    "extension": null,
+    "call_block_name": null,
+    "call_block_country_code": "1",
+    "call_block_number": "5551234567",
+    "call_block_count": "0",
+    "call_block_app": "reject",
+    "call_block_data": null,
+    "date_added": "1795810110",
+    "call_block_enabled": true,
+    "call_block_description": "robocaller",
+    "insert_date": "2026-11-27 20:08:30.240000+00",
+    "update_date": null,
+    "call_block_action": "reject"
+  }
+}
+```
+
+As in the GUI, saving an entry (create or update) enables the domain's
+`call_block` dialplan if it was disabled, and the dialplan cache of the
+domain is then cleared; without that dialplan FreeSWITCH never looks at the
+entries.
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/call_block/9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"call_block_action": "voicemail:101"}'
+```
+
+Only the fields that are sent are changed. `date_added` is set to the time
+of the update, as the GUI does. The call block cache is cleared for the
+number the entry had and the number it has now.
+
+### Delete
+
+`204`. The call block cache of the number is cleared. The `call_block`
+dialplan stays enabled.
+
+---
+
+## Bridges
+
+A bridge is a named dial string, for example a number reached through a
+gateway. It can be chosen as a destination in the GUI and used by an outbound
+route (`bridge_uuid` in [Outbound routes](#outbound-routes)). A bridge made
+through the API always belongs to the current domain. Permission prefix:
+`bridge_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/bridges` | `bridge_view` |
+| `GET` | `/v1/bridges/{uuid}` | `bridge_view` |
+| `POST` | `/v1/bridges` | `bridge_add` |
+| `PUT`/`PATCH` | `/v1/bridges/{uuid}` | `bridge_edit` |
+| `DELETE` | `/v1/bridges/{uuid}` | `bridge_delete` |
+
+`GET /v1/bridges` accepts `search` (name, dial string, description).
+
+Importing bridges is not handled.
+
+### Fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `bridge_name` | string | Required. May not contain `< > " & `` ` `` $`. |
+| `bridge_action` | string | `user`, `gateway`, `profile` or `loopback`; limited to the actions enabled in the `bridge > action` setting. |
+| `bridge_gateways` | list of strings | `gateway` only. One to three different gateway UUIDs, tried at the same time. Each must be an enabled gateway of the current domain; users with `outbound_route_any_gateway` may use a gateway of any domain, as in the GUI. |
+| `bridge_profile` | string | `profile` only. The name of an enabled SIP profile. |
+| `destination_number` | string | What to dial; the form depends on the action, see below. |
+| `bridge_variables` | object | `gateway` and `profile` only. Channel variables, name to value. Only names from the `bridge > variable` setting (and names the bridge already has); values may contain letters, digits and `_ . + @ -`. A variable sent with an empty value is left out. |
+| `bridge_destination` | string | The whole dial string, instead of the parts above. See below. |
+| `bridge_enabled` | boolean | Default `true` |
+| `bridge_description` | string | |
+
+Read-only: `bridge_uuid`, `domain_uuid`, `insert_date`, `update_date`.
+
+The dial string is built from the parts the way the GUI builds it:
+
+| `bridge_action` | `destination_number` | Stored `bridge_destination` |
+| --- | --- | --- |
+| `user` | An extension (letters, digits, `_ . * + -`), optionally followed by `@<current domain name>` | `user/101` |
+| `loopback` | Digits, `*`, `+`, optionally followed by `/<current domain name>` | `loopback/101` |
+| `gateway` | Digits, `*`, `+`, optionally ending in `$1` (the number captured by an outbound route) | `sofia/gateway/<gateway uuid>/15551234567`, one per gateway separated by commas |
+| `profile` | A number or user name, optionally ending in `$1`, optionally followed by `@host` or `@host:port` | `sofia/external/15551234567@sip.carrier.example` |
+
+With variables the string starts with `{name=value,name=value}`.
+
+`bridge_destination` may be sent instead of the parts, but only in one of the
+four forms above. It is taken apart, each part is checked with the same rules
+(gateways, profile, number, variables) and the string is built again; any
+other dial string, and anything containing `|`, `:_:`, `[`...`]`, `${`...`}`
+or a different number per gateway, is refused with `422`. Sending
+`bridge_destination` together with any of the parts is refused.
+
+Every response contains `bridge_destination` and the parts read back from it
+(`bridge_action`, `bridge_gateways`, `bridge_profile`, `destination_number`,
+`bridge_variables`). The parts are `null` for a bridge whose dial string was
+made elsewhere (for example by a bridge import) and is not in one of the four
+forms.
+
+### Create
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/bridges?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"bridge_name": "owner mobile", "bridge_action": "gateway",
+       "bridge_gateways": ["a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"],
+       "destination_number": "15551234567"}'
+```
+
+`201`
+
+```json
+{
+  "data": {
+    "bridge_uuid": "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "bridge_name": "owner mobile",
+    "bridge_destination": "sofia/gateway/a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d/15551234567",
+    "bridge_enabled": true,
+    "bridge_description": null,
+    "insert_date": "2026-11-27 20:08:30.240000+00",
+    "update_date": null,
+    "bridge_action": "gateway",
+    "bridge_profile": null,
+    "bridge_gateways": ["a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"],
+    "destination_number": "15551234567",
+    "bridge_variables": {}
+  }
+}
+```
+
+The same bridge with the whole dial string:
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/bridges?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"bridge_name": "owner mobile",
+       "bridge_destination": "sofia/gateway/a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d/15551234567"}'
+```
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/bridges/5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"destination_number": "15557654321"}'
+```
+
+Only the fields that are sent are changed. Parts that are not sent keep the
+value they have in the stored dial string; when `bridge_action` changes, send
+all the parts of the new action. For a bridge whose parts are `null`, send
+`bridge_action` with all its parts, or `bridge_destination`.
+
+Outbound routes copy the dial string when they are made, so changing a bridge
+does not change routes that were created with it.
+
+### Delete
+
+`204`. Outbound routes made with the bridge keep working with their own copy
+of the dial string.
+
+---
+
 ## Ring groups
 
 An extension number that rings a list of destinations. Permission prefix:
@@ -1648,6 +2346,598 @@ curl -X PATCH "https://pbx.example.com/app/api/v1/ring_groups/3f8e2d1c-6b5a-4978
 `204`. Removes the ring group with its destinations, user assignments and
 dialplan. Inbound destinations that still transfer to its number are not
 changed.
+
+---
+
+## Paging groups
+
+A paging group is an extension number that, when dialed, makes a list of
+extensions answer automatically and plays the caller over their speakers
+(`page`), or lets them talk back (`intercom`). Permission prefix:
+`paging_group_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/paging_groups` | `paging_group_view` |
+| `GET` | `/v1/paging_groups/{uuid}` | `paging_group_view` |
+| `POST` | `/v1/paging_groups` | `paging_group_add` |
+| `PUT`/`PATCH` | `/v1/paging_groups/{uuid}` | `paging_group_edit` |
+| `DELETE` | `/v1/paging_groups/{uuid}` | `paging_group_delete` |
+
+Sending `destinations` also needs `paging_group_destination_add`, and
+`paging_group_destination_delete` when it replaces existing ones. The list
+takes `?search=` (name, number, description).
+
+### Fields
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `paging_group_name` | string | | Required |
+| `paging_group_extension` | string | | Required. Digits only, 20 at most. Must not be the number of an extension, a ring group or another paging group in the domain (`409 conflict`). |
+| `paging_group_type` | string | | `page` (default, one way: the destinations are muted) or `intercom` (two way) |
+| `paging_group_pin_number` | string | | 2 to 20 digits the caller must enter; several PINs separated by commas. Only returned to users with `paging_group_edit`. |
+| `paging_group_announcement_source` | string | | `none` (default), `sound` or `recording`: audio that is played to the destinations instead of the caller speaking |
+| `paging_group_announcement_sound` | string | | A sound file of the switch as the GUI lists it, for example `ivr/ivr-welcome.wav`. Required when the source is `sound`. |
+| `paging_group_announcement_recording_uuid` | string | | A recording of the domain. Required when the source is `recording`. |
+| `paging_group_caller_id_name` | string | `paging_group_caller_id_name` | Shown on the paged phones. Letters, digits, spaces and `. _ -`, 64 at most. |
+| `paging_group_caller_id_number` | string | `paging_group_caller_id_number` | Digits, `*`, `#`, optional leading `+` |
+| `paging_group_delay` | boolean | `paging_group_delay` | Record the caller's message first and play it to the destinations afterwards |
+| `paging_group_destination_status` | boolean | `paging_group_destination_status` | Skip destinations that are on a call. page.lua also does this when the value is not set. |
+| `paging_group_hangup_all` | boolean | `paging_group_hangup_all` | End the page for everyone when the caller hangs up. Default `true` for users with the permission. |
+| `paging_group_timeout` | integer | | End the page after this many seconds: 15, 30, 60, 90, 120, 180, 300, 600 or 900. `null` for no limit. |
+| `paging_group_enabled` | boolean | | Default `true` |
+| `paging_group_description` | string | | |
+| `destinations` | list | | See below. Replaces all destinations when sent. |
+
+Read-only: `paging_group_uuid`, `domain_uuid`, `dialplan_uuid`,
+`insert_date`, `update_date`.
+
+### Destination fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `destination_number` | string | Required. The number (or number alias) of an extension in the domain; digits only. No duplicates. |
+| `destination_enabled` | boolean | Default `true`. A destination that is not enabled is saved but not paged. |
+| `destination_description` | string | |
+
+Read-only: `paging_group_destination_uuid`. At most 200 destinations.
+
+Differences from the GUI, which is looser: the GUI does not check that the
+number is free or that a destination is an extension, accepts number ranges
+(`101-105`) as a destination, pages destinations that are not enabled, and
+keeps the hangup hook when `paging_group_hangup_all` is `false`. There is no
+limit setting for paging groups.
+
+### Create
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/paging_groups?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{
+    "paging_group_name": "Sales floor",
+    "paging_group_extension": "400",
+    "paging_group_timeout": 60,
+    "destinations": [
+      {"destination_number": "101"},
+      {"destination_number": "102", "destination_description": "Back office"}
+    ]
+  }'
+```
+
+`201`
+
+```json
+{
+  "data": {
+    "paging_group_uuid": "6d5e4f3a-2b1c-4d0e-9f8a-7b6c5d4e3f2a",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "dialplan_uuid": "0a9b8c7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d",
+    "insert_date": "2026-11-27 20:07:45.310000+00",
+    "update_date": null,
+    "paging_group_name": "Sales floor",
+    "paging_group_extension": "400",
+    "paging_group_type": "page",
+    "paging_group_pin_number": null,
+    "paging_group_announcement_source": "none",
+    "paging_group_announcement_sound": null,
+    "paging_group_announcement_recording_uuid": null,
+    "paging_group_caller_id_name": null,
+    "paging_group_caller_id_number": null,
+    "paging_group_delay": null,
+    "paging_group_destination_status": null,
+    "paging_group_hangup_all": true,
+    "paging_group_timeout": 60,
+    "paging_group_enabled": true,
+    "paging_group_description": null,
+    "destinations": [
+      {
+        "paging_group_destination_uuid": "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e",
+        "destination_number": "101",
+        "destination_enabled": true,
+        "destination_description": null
+      },
+      {
+        "paging_group_destination_uuid": "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f",
+        "destination_number": "102",
+        "destination_enabled": true,
+        "destination_description": "Back office"
+      }
+    ]
+  }
+}
+```
+
+The dialplan for the number (which runs `page.lua`) is created with the
+group and the dialplan cache is cleared, so the number can be dialed at
+once.
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/paging_groups/6d5e4f3a-2b1c-4d0e-9f8a-7b6c5d4e3f2a?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"paging_group_type": "intercom", "destinations": [{"destination_number": "101"}]}'
+```
+
+Only the fields that are sent are changed. `destinations`, when sent,
+replaces the whole list (the destinations get new UUIDs); `[]` removes them
+all. The dialplan is rebuilt on every update.
+
+### Delete
+
+`204`. Removes the paging group with its destinations and its dialplan.
+
+---
+
+## Recordings
+
+A recording is an audio prompt of the domain: an IVR greeting, a ring group
+greeting, an announcement. The audio is a file in the domain's recordings
+directory and each file has a record. Permission prefix: `recording_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/recordings` | `recording_view` |
+| `GET` | `/v1/recordings/{uuid}` | `recording_view` |
+| `POST` | `/v1/recordings` (multipart upload) | `recording_upload` |
+| `POST` | `/v1/recordings` (JSON, from text) | `recording_add` and `recording_edit` |
+| `PUT`/`PATCH` | `/v1/recordings/{uuid}` | `recording_edit` |
+| `DELETE` | `/v1/recordings/{uuid}` | `recording_delete` |
+| `GET` | `/v1/recordings/{uuid}/file` | `recording_play` or `recording_download` |
+| `POST` | `/v1/recordings/{uuid}/file` (multipart upload) | `recording_upload` |
+
+The list shows the records in the database. A file put in the directory some
+other way (for example recorded by phone) gets its record when the
+Recordings page of the GUI is next opened, not through the API.
+
+### Fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `recording_name` | string | The name shown in the GUI. On an upload it defaults to the file name with dashes turned into spaces, in title case. Cannot be emptied. |
+| `recording_filename` | string | Set by the server on create. On update: letters, digits, `.`, `-` and `_`, starting with a letter or digit, same extension as before. |
+| `recording_description` | string | On an upload it defaults to the name of the uploaded file. |
+
+Read-only:
+
+| Field | Notes |
+| --- | --- |
+| `recording_uuid`, `domain_uuid`, `insert_date`, `update_date` | |
+| `recording_voice`, `recording_speed`, `recording_message` | The voice, speed and text of a recording made from text; otherwise `null` |
+| `storage` | `file`, or `base64` when the server's `recordings > storage_type` setting is `base64` and the audio is also kept in the database |
+| `file_exists` | boolean. Whether the file is in the domain's recordings directory. With `base64` storage it can be `false` while the audio is still available. |
+| `file_size` | Bytes, as a number: of the file, or of the stored audio when there is no file. `null` when there is neither. |
+
+`search` on the list matches `recording_name`, `recording_filename` and
+`recording_description`.
+
+### Create from a file
+
+A `multipart/form-data` POST with the audio in a part named `file` (`wav`,
+`mp3` or `ogg`) and optionally `recording_name` and `recording_description`
+as JSON in a part named `data`.
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/recordings?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -F 'data={"recording_name": "Main greeting"}' \
+  -F file=@main_greeting.wav
+```
+
+`201`
+
+```json
+{
+  "data": {
+    "recording_uuid": "c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "recording_filename": "main-greeting.wav",
+    "recording_name": "Main greeting",
+    "recording_description": "main_greeting.wav",
+    "recording_voice": null,
+    "recording_speed": null,
+    "recording_message": null,
+    "insert_date": "2026-11-27 21:02:11.480000+00",
+    "update_date": null,
+    "storage": "file",
+    "file_exists": true,
+    "file_size": 184364
+  }
+}
+```
+
+The file is stored under the name it was uploaded with, changed the way the
+GUI changes it: spaces and underscores become dashes, and any character
+other than letters, digits, `.` and `-` becomes a dash. The result must
+start with a letter or digit, otherwise `422`.
+
+`409 conflict` when the domain already has a recording or a file with that
+file name. (The GUI silently overwrites the file in that case.) To replace
+the audio of an existing recording use `POST /v1/recordings/{uuid}/file`.
+
+### Create from text
+
+Only on servers with text to speech set up (the `speech > enabled` and
+`speech > engine` settings); otherwise `409 unsupported`.
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/recordings?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"recording_name": "Closed", "text": "We are closed. Please call back tomorrow.", "voice": "alloy"}'
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `recording_name` | string | Required. The file name is made from it: every character other than letters, digits, `-` and `_` becomes `_`, plus the engine's extension (`wav` or `mp3`). It must start with a letter or digit. |
+| `text` | string | Required. The words to speak, at most 4000 characters. |
+| `voice` | string | Required. One of the voices of the server's speech engine; an unknown voice gives `422` with the list. |
+| `speed` | string or number | Optional, default `1.0`. One of the engine's speed options; `422` if the engine has none. |
+| `recording_description` | string | Optional |
+
+`language` and `model` are rejected (`422`): the GUI page does not pass them
+to the speech engine either.
+
+`201` with the record, as above, with `recording_voice`, `recording_speed`
+(when the engine has speeds) and `recording_message` filled in.
+`409 conflict` when the file name is taken. `502 speech_failed` when the
+engine returned no audio; nothing is saved then.
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/recordings/c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"recording_name": "Main greeting 2027", "recording_filename": "main-greeting-2027.wav"}'
+```
+
+Changing `recording_filename` renames the file on disk. `409 conflict` when
+the new name is taken. IVR menus, ring groups and anything else that plays
+the recording refer to it by file name and are **not** changed, the same as
+in the GUI; update them yourself.
+
+The audio cannot be made again from text on an update; delete the recording
+and create it again.
+
+### Download
+
+`GET /v1/recordings/{uuid}/file` returns the audio (`audio/wav`,
+`audio/mpeg` or `audio/ogg`) as an attachment. `404` when the recording has
+no audio on the server.
+
+### Replace the audio
+
+`POST /v1/recordings/{uuid}/file` with a multipart `file` part replaces the
+audio and keeps the record and the file name, so everything that plays the
+recording keeps working. The file must have the same extension as the
+recording (`422` otherwise). The response is the record (`200`).
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/recordings/c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f/file?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -F file=@new_greeting.wav
+```
+
+### Delete
+
+`204`. Removes the record and the file. Things that still play the
+recording are not changed and will find no file.
+
+---
+
+## Music on hold
+
+Music on hold is kept in categories. A category has one record per sample
+rate, and each record has a directory of audio files that are played in
+turn. A record of this resource is one category at one rate, with its
+settings and its files. Permission prefix: `music_on_hold_`.
+
+The list holds the records of the current domain and the **global** ones
+(`"global": true`, `domain_uuid` `null`), which every domain can play. A
+global record can only be changed with the extra permissions in the table.
+A category made through the API always belongs to the current domain.
+
+| Method | Path | Permission | Also needed for a global record |
+| --- | --- | --- | --- |
+| `GET` | `/v1/music_on_hold` | `music_on_hold_view` | |
+| `GET` | `/v1/music_on_hold/{uuid}` | `music_on_hold_view` | |
+| `GET` | `/v1/music_on_hold/{uuid}/file?name=` | `music_on_hold_view` | |
+| `POST` | `/v1/music_on_hold` (multipart upload) | `music_on_hold_add` | (never global) |
+| `POST` | `/v1/music_on_hold/{uuid}/file` (multipart upload) | `music_on_hold_add` | `music_on_hold_global` |
+| `POST` | `/v1/music_on_hold/{uuid}/delete_file` | `music_on_hold_delete` | `music_on_hold_global` |
+| `PUT`/`PATCH` | `/v1/music_on_hold/{uuid}` | `music_on_hold_edit` | `music_on_hold_global` and `music_on_hold_domain` |
+| `DELETE` | `/v1/music_on_hold/{uuid}` | `music_on_hold_delete` | `music_on_hold_global` |
+
+### Fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `music_on_hold_shuffle` | boolean | Play the files in random order. `false` for a new category. |
+| `music_on_hold_channels` | integer | `1` (mono) or `2` (stereo). `1` for a new category. |
+| `music_on_hold_interval` | integer | Milliseconds, 10 to 120. `20` for a new category. |
+| `music_on_hold_timer_name` | string | Lower case letters, digits and `_`. `soft` for a new category. |
+| `music_on_hold_chime_list` | string | A sound played over the music from time to time: the file name of a recording of the domain, `phrase:<uuid>` of a phrase of the domain, or a sound file of the switch such as `ivr/ivr-please_hold.wav`. Anything else is `422`. |
+| `music_on_hold_chime_freq` | integer | Seconds between chimes, 1 to 86400 |
+| `music_on_hold_chime_max` | integer | 1 to 86400 |
+
+Read-only (set on create, where marked):
+
+| Field | Notes |
+| --- | --- |
+| `music_on_hold_uuid`, `domain_uuid`, `insert_date`, `update_date` | |
+| `global` | boolean |
+| `music_on_hold_name` | The category. Set on create. |
+| `music_on_hold_rate` | `"8000"`, `"16000"`, `"32000"`, `"48000"`, or `null` for the default rate. Set on create. |
+| `stream` | What other records use to play the category, for example `local_stream://example.com/jazz` |
+| `music_on_hold_path` | The directory. Only returned to users with `music_on_hold_path`. |
+| `directory_exists` | boolean. `false` when the directory is missing, or is outside the music directory of the record's domain; such a record has no `files` here and files cannot be added to it. |
+| `files` | List of `{"name", "size", "modified"}` for the `wav`, `mp3` and `ogg` files in the directory; `size` in bytes as a number |
+
+The name, rate, path and domain of a record cannot be changed. `search` on
+the list matches `music_on_hold_name`.
+
+### Create
+
+A `multipart/form-data` POST with the first audio file in a part named
+`file` (`wav`, `mp3` or `ogg`) and the category in a part named `data`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `music_on_hold_name` | string | Required. Letters, digits, `-` and `_`, starting with a letter or digit, at most 64. Spaces become `_`. |
+| `music_on_hold_rate` | integer | `8000`, `16000`, `32000`, `48000`, or `null`/omitted for the default rate |
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/music_on_hold?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -F 'data={"music_on_hold_name": "jazz", "music_on_hold_rate": 48000}' \
+  -F file=@blue_note.wav
+```
+
+`201`
+
+```json
+{
+  "data": {
+    "music_on_hold_uuid": "d5e6f7a8-b9c0-4d1e-8f2a-3b4c5d6e7f80",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "global": false,
+    "music_on_hold_name": "jazz",
+    "music_on_hold_rate": "48000",
+    "stream": "local_stream://example.com/jazz",
+    "music_on_hold_shuffle": false,
+    "music_on_hold_channels": "1",
+    "music_on_hold_interval": "20",
+    "music_on_hold_timer_name": "soft",
+    "music_on_hold_chime_list": null,
+    "music_on_hold_chime_freq": null,
+    "music_on_hold_chime_max": null,
+    "directory_exists": true,
+    "files": [
+      {"name": "blue_note.wav", "size": 5120044, "modified": "2026-11-27 21:10:03+00"}
+    ],
+    "insert_date": "2026-11-27 21:10:03.118000+00",
+    "update_date": null
+  }
+}
+```
+
+The directory is `<sounds>/music/<domain name>/<name>/<rate>` (`48000` for
+the default rate), as in the GUI. The file keeps its name with spaces turned
+into dashes; other characters than letters, digits, `.`, `-` and `_` become
+`_`, and the name must start with a letter or digit (`422` otherwise).
+
+Settings cannot be sent on create; update the record afterwards. To have the
+same category at another rate, create it again with the same name and the
+other rate. `409 conflict` when the category and rate already exists; the
+message names the record to add the file to.
+
+### Add a file
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/music_on_hold/d5e6f7a8-b9c0-4d1e-8f2a-3b4c5d6e7f80/file?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -F file=@so_what.mp3
+```
+
+`201` with the record, the new file in `files`. `409 conflict` when a file
+with that name is already there (the GUI overwrites it); delete it first to
+replace it.
+
+### Download a file
+
+`GET /v1/music_on_hold/{uuid}/file?name=blue_note.wav` returns the audio as
+an attachment. `name` must be one of the names in `files`; anything else is
+`404`.
+
+### Delete a file
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/music_on_hold/d5e6f7a8-b9c0-4d1e-8f2a-3b4c5d6e7f80/delete_file?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"name": "so_what.mp3"}'
+```
+
+`200` with the record. `name` must be one of the names in `files` (`404`
+otherwise). The body takes nothing else.
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/music_on_hold/d5e6f7a8-b9c0-4d1e-8f2a-3b4c5d6e7f80?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"music_on_hold_shuffle": true, "music_on_hold_chime_list": "main-greeting.wav", "music_on_hold_chime_freq": 60}'
+```
+
+`music_on_hold_shuffle` and `music_on_hold_channels` cannot be cleared.
+
+After a create, an added file and an update, the cached music configuration
+is cleared and FreeSWITCH is told to start and reload the stream. After a
+deleted file or record only the cache is cleared, as in the GUI; a stream
+that is playing may keep its old list of files until it reloads.
+
+### Delete
+
+`204`. Removes the record, the audio files in its directory, the directory
+if that leaves it empty, and the category's directory if that is then empty
+too. Files are kept when another record uses the same directory.
+Extensions, queues and other records that play the category are not
+changed.
+
+---
+
+## Phrases
+
+A phrase is a named sequence of audio steps (play a recording or sound file,
+pause). IVR menus and other features use it as a greeting with
+`phrase:<phrase_uuid>`. A phrase made through the API always belongs to the
+current domain. Permission prefix: `phrase_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/phrases` | `phrase_view` |
+| `GET` | `/v1/phrases/{uuid}` | `phrase_view` |
+| `POST` | `/v1/phrases` | `phrase_add` |
+| `PUT`/`PATCH` | `/v1/phrases/{uuid}` | `phrase_edit` |
+| `DELETE` | `/v1/phrases/{uuid}` | `phrase_delete` |
+
+`GET /v1/phrases` accepts `search` (name, language, description).
+
+Global phrases, copying a phrase and typing a free path for a play step are
+not handled.
+
+### Fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `phrase_name` | string | Required. Spaces become `_` and `'` is removed, as in the GUI. Letters, digits, `_ . -`, at most 100 characters. |
+| `phrase_language` | string | A language code such as `en` or `fr`. Default `en`. |
+| `phrase_enabled` | boolean | Default `true`. FreeSWITCH ignores a disabled phrase. |
+| `phrase_description` | string | |
+| `details` | list | The steps, in the order they are played. See below. |
+
+Read-only: `phrase_uuid`, `domain_uuid`, `insert_date`, `update_date`.
+
+### Detail fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `phrase_detail_function` | string | Required. `play-file` or `execute`. |
+| `phrase_detail_data` | string | Required. What to play or do; see below. |
+
+Read-only: `phrase_detail_uuid`, `phrase_detail_order` (three digits, `010`,
+`020`, ... set from the position in the list).
+
+`phrase_detail_data` for `play-file` is one of:
+
+- a recording of the domain, by its file name (`welcome.wav`). It is stored
+  and returned the way the GUI stores it: the full path
+  (`/var/lib/freeswitch/recordings/<domain>/welcome.wav`), or
+  `${lua streamfile.lua welcome.wav}` when recordings are kept in the
+  database. Both stored forms are accepted too, so a fetched phrase can be
+  sent back;
+- a sound file of the switch, for example `ivr/ivr-please_hold.wav`.
+
+Anything else is refused; the API does not upload audio.
+
+`phrase_detail_data` for `execute` is:
+
+- a pause, `sleep(<milliseconds>)`, 100 to 5000 in steps of 100
+  (`sleep(500)`), as the GUI offers;
+- with the `phrase_execute` permission, another application as
+  `application(arguments)`. The arguments are limited to letters, digits,
+  spaces and `_ . , : ; / = + @ * # % ! ? -`, without `..`. Applications that
+  run commands or scripts, set variables or move the call (`system`, `lua`,
+  `set`, `bridge`, `transfer`, ...) are always refused.
+
+A phrase has at most 99 steps.
+
+### Create
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/phrases?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"phrase_name": "welcome", "details": [
+        {"phrase_detail_function": "play-file", "phrase_detail_data": "welcome.wav"},
+        {"phrase_detail_function": "execute", "phrase_detail_data": "sleep(500)"},
+        {"phrase_detail_function": "play-file", "phrase_detail_data": "ivr/ivr-please_hold.wav"}]}'
+```
+
+`201`
+
+```json
+{
+  "data": {
+    "phrase_uuid": "c0a1b2c3-d4e5-4f60-8a9b-0c1d2e3f4a5b",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "insert_date": "2026-11-27 20:08:30.240000+00",
+    "update_date": null,
+    "phrase_name": "welcome",
+    "phrase_language": "en",
+    "phrase_enabled": true,
+    "phrase_description": null,
+    "details": [
+      {
+        "phrase_detail_uuid": "0d7c8f2a-1b3c-4d5e-8f60-7a8b9c0d1e2f",
+        "phrase_detail_function": "play-file",
+        "phrase_detail_data": "/var/lib/freeswitch/recordings/store.example.com/welcome.wav",
+        "phrase_detail_order": "010"
+      },
+      {
+        "phrase_detail_uuid": "1e8d9a3b-2c4d-4e6f-9a71-8b9c0d1e2f3a",
+        "phrase_detail_function": "execute",
+        "phrase_detail_data": "sleep(500)",
+        "phrase_detail_order": "020"
+      },
+      {
+        "phrase_detail_uuid": "2f9e0b4c-3d5e-4f70-8b82-9c0d1e2f3a4b",
+        "phrase_detail_function": "play-file",
+        "phrase_detail_data": "ivr/ivr-please_hold.wav",
+        "phrase_detail_order": "030"
+      }
+    ]
+  }
+}
+```
+
+Use the phrase as an IVR menu greeting with
+`"ivr_menu_greet_long": "phrase:c0a1b2c3-d4e5-4f60-8a9b-0c1d2e3f4a5b"`.
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/phrases/c0a1b2c3-d4e5-4f60-8a9b-0c1d2e3f4a5b?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"details": [{"phrase_detail_function": "play-file", "phrase_detail_data": "closed.wav"}]}'
+```
+
+Only the fields that are sent are changed. When `details` is sent it replaces
+all of the phrase's steps. FreeSWITCH reads phrases from the database; the
+cached copy of the phrase is cleared after every change, so the next call
+hears the new version.
+
+### Delete
+
+`204`. Removes the phrase and its steps. It is not checked whether an IVR
+menu or another feature still uses the phrase; change those first.
 
 ---
 
@@ -2959,6 +4249,8 @@ prefix: `xml_cdr_`.
 | --- | --- | --- |
 | `GET` | `/v1/call_records` | `xml_cdr_view` |
 | `GET` | `/v1/call_records/{uuid}` | `xml_cdr_view` |
+| `GET` | `/v1/call_records/{uuid}?details=true` | `xml_cdr_view` and `xml_cdr_details` |
+| `GET` | `/v1/call_records/{uuid}/recording` | `xml_cdr_view`, `xml_cdr_recording`, and `xml_cdr_recording_play` or `xml_cdr_recording_download` |
 
 `{uuid}` is the record's `xml_cdr_uuid`, which is also the UUID the call's
 first channel had while it was live (see [Active calls](#active-calls) and
@@ -3016,7 +4308,7 @@ without it the request gives `403`.
 | `status` | string | `xml_cdr_status` | See the `status` parameter |
 | `missed_call` | boolean | `xml_cdr_status` | `null` counts as not missed |
 | `hangup_cause` | string | `xml_cdr_hangup_cause` | |
-| `recording` | boolean | `xml_cdr_recording` | Whether the record has a recording. The file itself is not served by the API. |
+| `recording` | boolean | `xml_cdr_recording` | Whether the record has a recording. See [Recording](#recording). |
 | `pdd_ms` | string | `xml_cdr_pdd` | Post dial delay in milliseconds |
 | `rtp_audio_in_mos` | string | `xml_cdr_mos` | Audio quality score, `null` when there was no audio |
 | `read_codec`, `write_codec` | string | `xml_cdr_codecs` | |
@@ -3025,9 +4317,10 @@ without it the request gives `403`.
 
 A field whose permission the user lacks is left out of the response.
 
-Not returned: the raw XML/JSON record, the call flow, call logs,
-transcripts, and custom `cdr > field` columns. Records in an archive
-database (`cdr > archive_database`) are not searched.
+Not returned: the raw XML/JSON record, call logs and custom `cdr > field`
+columns. Records in an archive database (`cdr > archive_database`) are not
+searched. The call flow, the transcript and selected channel variables come
+with [`details=true`](#details).
 
 ### Paging and `meta`
 
@@ -3092,6 +4385,304 @@ curl "https://pbx.example.com/app/api/v1/call_records?start=2026-11-26T00:00:00Z
 does not need a time window.
 
 `POST`, `PUT`, `PATCH` and `DELETE` give `405`.
+
+### Details
+
+`GET /v1/call_records/{uuid}?details=true` returns the same record with a
+`details` object: what the Call Detail Records details page shows beyond the
+list columns. It needs `xml_cdr_details` (`403` without it) and is slower
+than the plain fetch, so ask for it per call, not for a whole list.
+`details=false` is the plain fetch; any other value gives `400`.
+
+The details, like the plain fetch, are only given for a call the list would
+show to the user; otherwise `404`.
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `call_disposition` | string | `xml_cdr_call_disposition` | |
+| `outbound_caller_id_name`, `outbound_caller_id_number` | string | | Only on outbound calls |
+| `call_flow` | list | | The page's call flow summary, see below. `[]` when the record has no call flow. |
+| `transcription` | object | | The transcript of the recording, see below. `null` when transcription is not in use (`transcribe > enabled` and `transcribe > engine` settings) or the call has none. |
+| `call_stats` | object | `xml_cdr_call_stats` | Audio statistics by direction (`inbound`, `outbound`), each an object of name => value. `null` when the record has none. |
+| `variables` | object | `xml_cdr_variables` | Selected channel variables, see below. `null` when the stored record is gone. |
+
+A field whose permission the user lacks is left out.
+
+`call_flow` has one entry for each application the call went through, in
+order:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `application` | string | `destinations`, `ring_groups`, `extensions`, `ivr_menus`, `time_conditions`, `call_flows`, `call_centers`, `conferences`, `voicemails`, `dialplans`; `null` when it was not recognised |
+| `application_label` | string | The name of the application in the domain's language |
+| `source_number`, `source_uuid` | string | The caller's user name and, when it is an extension of the domain, its UUID |
+| `destination_number` | string | The number this step was sent to |
+| `destination_uuid`, `destination_label` | string | The record the number belongs to (for `ring_groups` the dialplan UUID of the ring group, and so on, as linked on the GUI page) and its label |
+| `status` | string | `routed`, `waited`, `answered`, `missed`, `voicemail`, `parked`, `unparked`; the last entry has the call's `status` |
+| `start_epoch`, `end_epoch` | integer | Unix time |
+| `start_stamp`, `end_stamp` | string | The same in the domain's time zone, `2026-11-26T10:39:07-08:00` |
+| `duration_seconds` | integer | |
+
+Only applications the user may choose as a destination in the GUI are
+recognised, as on the page.
+
+`transcription`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `segments` | list | `speaker` (string), `start`, `end` (seconds, number or `null`) and `text` for each spoken segment |
+| `summary` | string | The generated summary, `null` when there is none |
+
+`variables` holds a fixed list of the channel variables FreeSWITCH stored
+with the call, as strings; a variable that is not set is left out:
+
+| Group | Variables |
+| --- | --- |
+| Call and legs | `uuid`, `call_uuid`, `bridge_uuid`, `signal_bond`, `originate_signal_bond`, `originating_leg_uuid`, `originated_legs`, `last_bridge_to`, `channel_name`, `direction`, `call_direction`, `domain_name`, `user_context`, `extension_uuid`, `ring_group_uuid`, `ivr_menu_uuid`, `call_center_queue_uuid`, `accountcode`, `last_app`, `missed_call` |
+| Caller ID | `caller_id_name`, `caller_id_number`, `caller_destination`, `callee_id_name`, `callee_id_number`, `effective_caller_id_name`, `effective_caller_id_number`, `outbound_caller_id_name`, `outbound_caller_id_number`, `origination_callee_id_name` |
+| Codecs | `read_codec`, `read_rate`, `write_codec`, `write_rate`, `original_read_codec`, `original_read_rate`, `rtp_use_codec_name`, `rtp_use_codec_rate`, `rtp_use_codec_ptime`, `rtp_use_codec_channels`, `ep_codec_string`, `absolute_codec_string`, `dtmf_type` |
+| Hangup | `hangup_cause`, `hangup_cause_q850`, `sip_hangup_disposition`, `sip_hangup_phrase`, `sip_term_status`, `sip_term_cause`, `sip_invite_failure_status`, `sip_invite_failure_phrase`, `proto_specific_hangup_cause`, `bridge_hangup_cause`, `last_bridge_hangup_cause`, `originate_disposition`, `originate_failed_cause`, `endpoint_disposition`, `DIALSTATUS` |
+| Network and device | `sip_user_agent`, `sofia_profile_name`, `sip_call_id`, `sip_network_ip`, `sip_network_port`, `sip_received_ip`, `sip_received_port`, `sip_via_protocol`, `sip_nat_detected`, `sip_local_network_addr`, `remote_media_ip`, `remote_media_port`, `local_media_ip`, `local_media_port`, `advertised_media_ip`, `sip_from_user`, `sip_from_host`, `sip_to_user`, `sip_to_host`, `sip_req_user`, `sip_req_host` |
+| Times | `start_stamp`, `answer_stamp`, `end_stamp`, `start_epoch`, `answer_epoch`, `end_epoch`, `duration`, `mduration`, `billsec`, `billmsec`, `waitsec`, `answersec`, `progresssec`, `progress_mediasec`, `hold_accum_seconds` |
+| Audio quality | `rtp_audio_in_mos`, `rtp_audio_in_quality_percentage`, `rtp_audio_in_packet_count`, `rtp_audio_in_skip_packet_count`, `rtp_audio_in_flaw_total`, `rtp_audio_in_jitter_min_variance`, `rtp_audio_in_jitter_max_variance`, `rtp_audio_in_jitter_loss_rate`, `rtp_audio_out_packet_count` |
+
+Nothing else of the stored record is returned: not the SIP authentication
+values, SDP, SIP headers, dialed digits, PIN numbers or application
+arguments, and not the page's channel data, application log or raw call
+flow. Records kept as XML, or only as files in the `xml_cdr` archive
+directory, give an empty `call_flow` and `variables: null`.
+
+```sh
+curl "https://pbx.example.com/app/api/v1/call_records/248d2a31-153f-45be-97a9-0427a5b72e5c?details=true" \
+  -H "Authorization: Bearer $KEY"
+```
+
+`200` (list columns and most variables left out here)
+
+```json
+{
+  "data": {
+    "xml_cdr_uuid": "248d2a31-153f-45be-97a9-0427a5b72e5c",
+    "direction": "inbound",
+    "status": "missed",
+    "details": {
+      "call_disposition": null,
+      "call_flow": [
+        {
+          "application": "destinations",
+          "application_label": "Destinations",
+          "source_number": "19165550123",
+          "source_uuid": null,
+          "destination_number": "15105550100",
+          "destination_uuid": "bef9593b-c2f9-4574-9a39-e733c45bbe64",
+          "destination_label": null,
+          "status": "routed",
+          "start_epoch": 1795718347,
+          "start_stamp": "2026-11-26T10:39:07-08:00",
+          "end_epoch": 1795718347,
+          "end_stamp": "2026-11-26T10:39:07-08:00",
+          "duration_seconds": 0
+        },
+        {
+          "application": "ring_groups",
+          "application_label": "Ring Groups",
+          "source_number": "19165550123",
+          "source_uuid": null,
+          "destination_number": "6000",
+          "destination_uuid": "f07b7680-e711-4b09-aa70-99c7f68198a9",
+          "destination_label": "6000 Ring All",
+          "status": "missed",
+          "start_epoch": 1795718347,
+          "start_stamp": "2026-11-26T10:39:07-08:00",
+          "end_epoch": 1795718351,
+          "end_stamp": "2026-11-26T10:39:11-08:00",
+          "duration_seconds": 3
+        }
+      ],
+      "transcription": null,
+      "call_stats": null,
+      "variables": {
+        "uuid": "248d2a31-153f-45be-97a9-0427a5b72e5c",
+        "originated_legs": "2d4d79ad-7958-4c4d-bc8f-2cdec17a8e35;+15105550100;102",
+        "read_codec": "PCMU",
+        "write_codec": "PCMU",
+        "hangup_cause": "ORIGINATOR_CANCEL",
+        "hangup_cause_q850": "16",
+        "sip_hangup_disposition": "recv_cancel",
+        "sip_term_status": "487",
+        "sip_user_agent": "Twilio Gateway",
+        "sip_network_ip": "203.0.113.2",
+        "remote_media_ip": "203.0.113.36",
+        "mduration": "3280"
+      }
+    }
+  }
+}
+```
+
+### Recording
+
+`GET /v1/call_records/{uuid}/recording` sends the call's recording as a file
+(`audio/wav`, `audio/mpeg` or `audio/ogg`, as an attachment named like the
+file on the server).
+
+```sh
+curl "https://pbx.example.com/app/api/v1/call_records/248d2a31-153f-45be-97a9-0427a5b72e5c/recording" \
+  -H "Authorization: Bearer $KEY" -o call.wav
+```
+
+- Permissions: `xml_cdr_view`, `xml_cdr_recording`, and one of
+  `xml_cdr_recording_play` and `xml_cdr_recording_download`, as for the
+  play and download buttons of the GUI.
+- `404` "Call record not found." when the call is not one the list would
+  show to the user; `404` "Recording not found." when the call has no
+  recording (`recording` is `false`) or the file is gone.
+- Only a wav, mp3 or ogg file inside the current domain's recordings
+  directory (`switch > recordings` setting, then the domain name) is sent.
+  A call record of this domain whose recording was written into another
+  domain's directory gives `404` here; fetch it in that domain.
+- The whole file is sent; HTTP range requests are not supported.
+
+The recordings can also be listed on their own, see
+[Call recordings](#call-recordings).
+
+---
+
+## Call recordings
+
+The recordings of calls in the current domain: the call records that have a
+recording, as on the Call Recordings page. Permission prefix:
+`call_recording_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/call_recordings` | `call_recording_view` |
+| `GET` | `/v1/call_recordings/{uuid}` | `call_recording_view` |
+| `GET` | `/v1/call_recordings/{uuid}/file` | `call_recording_view`, and `call_recording_play` or `call_recording_download` |
+| `DELETE` | `/v1/call_recordings/{uuid}` | `call_recording_delete` |
+
+`{uuid}` is the `call_recording_uuid`, which is the `xml_cdr_uuid` of the
+call (see [Call records](#call-records)). Recordings are made by FreeSWITCH
+during a call; they cannot be created or changed through the API.
+
+As on the GUI page, a user with `call_recording_view` gets every recording
+of the domain; there is no per-extension rule here (unlike
+[Call records](#call-records)). Ring group legs that lost the race are left
+out.
+
+### List parameters
+
+All are optional. An unknown parameter gives `400 invalid_parameter`.
+
+| Parameter | Notes |
+| --- | --- |
+| `start` | Calls that started at or after this time. ISO 8601: `2026-11-27`, `2026-11-27T09:00:00Z`, `2026-11-27T09:00:00-08:00`. Without an offset the domain's time zone is used. Write `+` as `%2B` in a URL. **Default: 24 hours before `end`, or before now.** |
+| `end` | Calls that started at or before this time. Default: no upper bound. |
+| `search` | Text contained in the direction, caller ID name or number, caller destination, destination number or file name; not case sensitive. At most 100 characters. |
+| `call_direction` | `inbound`, `outbound` or `local` |
+| `caller_id_number` | Exact match; `*` matches any characters (`1916*`). Letters, digits and `+ * # . _ @ -`. |
+| `destination_number` | As `caller_id_number` |
+| `order` | `desc` (default, newest first) or `asc`, by `call_recording_date` |
+| `limit` | 1 to 500, default `50` |
+| `offset` | Default `0` |
+
+`meta` is the same as for [Call records](#paging-and-meta): `total` (counted
+up to the `cdr > limit` setting), `limit`, `offset`, `total_capped`,
+`has_more`, and the `start` and `end` that were used.
+
+### Fields
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `call_recording_uuid` | string | | The call's `xml_cdr_uuid` |
+| `domain_uuid` | string | | |
+| `call_direction` | string | | `inbound`, `outbound`, `local` |
+| `caller_id_name`, `caller_id_number` | string | | |
+| `caller_destination` | string | | The number the caller dialed |
+| `destination_number` | string | | Where the call went |
+| `call_recording_name` | string | | The file name on the server |
+| `call_recording_length` | string | | Seconds (the duration of the call) |
+| `call_recording_date` | timestamp | | When the call started |
+| `has_transcription` | boolean | `call_recording_transcribe` | Whether the recording has a transcript. Only present when transcription is in use (`transcribe > enabled` and `transcribe > engine` settings). |
+| `file_exists` | boolean | | Fetch one only. `false` when the file is gone from the server or is not one the API serves (see below). |
+| `transcription` | object | `xml_cdr_details` | Fetch one only. `segments` (`speaker`, `start`, `end`, `text`) and `summary`, as in the [details of a call record](#details); `null` when there is none or transcription is not in use. |
+
+The directory of the file on the server is not returned.
+
+### Example
+
+```sh
+curl "https://pbx.example.com/app/api/v1/call_recordings?start=2026-11-01&search=1916&limit=1" \
+  -H "Authorization: Bearer $KEY"
+```
+
+`200`
+
+```json
+{
+  "data": [
+    {
+      "call_recording_uuid": "5f0a4c6e-0e3a-4a55-9c5e-3d1f2b7a9e10",
+      "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+      "call_direction": "inbound",
+      "caller_id_name": "JANE DOE",
+      "caller_id_number": "19165550123",
+      "caller_destination": "+15105550100",
+      "destination_number": "101",
+      "call_recording_name": "5f0a4c6e-0e3a-4a55-9c5e-3d1f2b7a9e10.mp3",
+      "call_recording_length": "42",
+      "call_recording_date": "2026-11-26 18:39:07+00"
+    }
+  ],
+  "meta": {"total": 1, "limit": 1, "offset": 0, "total_capped": false, "has_more": false,
+           "start": "2026-11-01T00:00:00-07:00", "end": null}
+}
+```
+
+### Download
+
+```sh
+curl "https://pbx.example.com/app/api/v1/call_recordings/5f0a4c6e-0e3a-4a55-9c5e-3d1f2b7a9e10/file" \
+  -H "Authorization: Bearer $KEY" -o call.mp3
+```
+
+Sends the file (`audio/wav`, `audio/mpeg` or `audio/ogg`) as an attachment.
+It is named like the file on the server, or by the
+`call_recordings > record_name` setting when that is set (with `${uuid}`,
+`${caller_id_name}`, `${caller_id_number}`, `${caller_destination}`,
+`${destination_number}`, `${date}`, `${call_direction}`, `${year}`,
+`${month_name}`, `${month_number}`, `${day}` and `${time}` filled in, as for
+a download in the GUI).
+
+- `404` "Call recording not found." when the call has no recording or
+  belongs to another domain; `404` "Recording not found." when the file is
+  gone.
+- Only a wav, mp3 or ogg file inside the current domain's recordings
+  directory (`switch > recordings` setting, then the domain name) is sent.
+  A call of this domain whose recording was written into another domain's
+  directory gives `404`.
+- The whole file is sent; HTTP range requests are not supported.
+
+The same file is available as
+`GET /v1/call_records/{uuid}/recording`, with the Call Detail Records
+permissions.
+
+### Delete
+
+`DELETE /v1/call_recordings/{uuid}` gives `204`. As in the GUI it removes
+the file from the server and clears the recording on the call record
+(`record_path`, `record_name`, `record_length`), so the call no longer
+appears here and its `recording` field becomes `false`. The call record
+itself and any transcript are kept.
+
+- When the file is already gone, the recording is still cleared.
+- `409 conflict` when the file exists but is not a wav, mp3 or ogg file
+  inside the current domain's recordings directory; nothing is changed.
+- `500 delete_failed` when the server could not remove the file; nothing is
+  changed.
+
+Not available: recordings of all domains at once, downloading several
+recordings as a zip file, and queuing a transcription.
 
 ---
 
@@ -3295,6 +4886,183 @@ URI destinations, and an outside number as the source.
 
 ---
 
+## Call broadcasts
+
+A call broadcast is a saved campaign: a list of phone numbers that the PBX
+calls and, when a call is answered, connects to a number in the domain's
+dialplan (an extension, an IVR menu, a ring group...). Saving a broadcast
+places no calls; **starting it does**. Permission prefix: `call_broadcast_`.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/call_broadcasts` | `call_broadcast_view` |
+| `GET` | `/v1/call_broadcasts/{uuid}` | `call_broadcast_view` |
+| `POST` | `/v1/call_broadcasts` | `call_broadcast_add` |
+| `PUT`/`PATCH` | `/v1/call_broadcasts/{uuid}` | `call_broadcast_edit` |
+| `DELETE` | `/v1/call_broadcasts/{uuid}` | `call_broadcast_delete` |
+| `POST` | `/v1/call_broadcasts/{uuid}/start` | `call_broadcast_send` |
+| `POST` | `/v1/call_broadcasts/{uuid}/stop` | `call_broadcast_send` |
+
+The list takes `?search=`, which looks in the name, description and caller
+ID (and in the phone numbers for users with `call_broadcast_phone_numbers`).
+
+### Fields
+
+| Field | Type | Permission | Notes |
+| --- | --- | --- | --- |
+| `broadcast_name` | string | | Required |
+| `broadcast_description` | string | | |
+| `phone_numbers` | list of strings | `call_broadcast_phone_numbers` | Required on create. Each entry is a number of 2 to 20 digits, optionally followed by `\|` and a name (`"15105550101\|Doe,John"`; letters, digits, spaces and `, . _ ' -`, 64 at most). No duplicates, at most 500 entries. Replaces the whole list when sent. Only returned to users with the permission. |
+| `broadcast_caller_id_name` | string | `call_broadcast_caller_id` | Letters, digits, single spaces and `. _ + * # -`, 64 at most. `anonymous` is sent when empty. |
+| `broadcast_caller_id_number` | string | `call_broadcast_caller_id` | Digits, 20 at most. A broadcast without one cannot be started. |
+| `broadcast_destination_data` | string | `call_broadcast_destination_number` | Where an answered call is sent: digits, `*` and `#`. Must be an extension of the domain or a number the GUI offers as a destination (ring group, IVR menu...). A broadcast without one cannot be started. |
+| `broadcast_start_time` | integer | `call_broadcast_start_time` | Seconds to wait after start before the first call, 0 to 2678400. `null`: 3 seconds. |
+| `broadcast_concurrent_limit` | integer | `call_broadcast_concurrent_limit` | Calls per batch, 1 to 1000. Only has an effect together with `broadcast_timeout`. |
+| `broadcast_timeout` | integer | `call_broadcast_timeout` | Seconds between batches, 1 to 86400 |
+| `broadcast_avmd` | boolean | `call_broadcast_voicemail_detection` | Start answering machine detection (`avmd`) when a call is answered. Default `true` for users with the permission. |
+| `broadcast_accountcode` | string | `call_broadcast_accountcode` | Letters, digits and `. _ @ -`. The domain name is used when empty. |
+| `broadcast_toll_allow` | string | `call_broadcast_toll_allow` | Letters, digits and `_ , : -`. Saved, but not used when the broadcast is started (see below). |
+
+Read-only: `call_broadcast_uuid`, `domain_uuid`, `insert_date`,
+`update_date`, `phone_number_count`.
+
+Differences from the GUI: `broadcast_start_time` is the delay in seconds,
+which is what the GUI stores (it converts the date picked in the form to
+seconds counted from the moment of saving); the number list cannot be
+uploaded as a file; and the GUI accepts any text as numbers, caller ID and
+destination. There is no limit setting and no "enabled" flag for call
+broadcasts.
+
+### Create
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/call_broadcasts?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{
+    "broadcast_name": "Appointment reminder",
+    "broadcast_caller_id_name": "Front Desk",
+    "broadcast_caller_id_number": "15105550100",
+    "broadcast_destination_data": "5000",
+    "broadcast_concurrent_limit": 2,
+    "broadcast_timeout": 60,
+    "phone_numbers": ["15105550101|Doe,John", "15105550102"]
+  }'
+```
+
+`201`
+
+```json
+{
+  "data": {
+    "call_broadcast_uuid": "3f2b6c1e-9a47-4d0b-8e5c-7a1d2b3c4d5e",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "insert_date": "2026-11-27 20:07:45.310000+00",
+    "update_date": null,
+    "broadcast_name": "Appointment reminder",
+    "broadcast_description": null,
+    "broadcast_start_time": null,
+    "broadcast_timeout": 60,
+    "broadcast_concurrent_limit": 2,
+    "broadcast_caller_id_name": "Front Desk",
+    "broadcast_caller_id_number": "15105550100",
+    "broadcast_destination_data": "5000",
+    "broadcast_avmd": true,
+    "broadcast_accountcode": "store.pbx.example.com",
+    "broadcast_toll_allow": null,
+    "phone_number_count": 2,
+    "phone_numbers": ["15105550101|Doe,John", "15105550102"]
+  }
+}
+```
+
+### Update
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/call_broadcasts/3f2b6c1e-9a47-4d0b-8e5c-7a1d2b3c4d5e?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"broadcast_avmd": false, "broadcast_start_time": 300}'
+```
+
+Only the fields that are sent are changed; `null` clears a number field.
+Calls that are already scheduled are not changed by an update.
+
+### Start
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/call_broadcasts/3f2b6c1e-9a47-4d0b-8e5c-7a1d2b3c4d5e/start?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY"
+```
+
+**This places one real outbound call for every phone number.** No body is
+accepted. `202`:
+
+```json
+{
+  "data": {
+    "call_broadcast_uuid": "3f2b6c1e-9a47-4d0b-8e5c-7a1d2b3c4d5e",
+    "scheduled": 2,
+    "duplicates_skipped": 0,
+    "first_call_in_seconds": 3,
+    "last_call_in_seconds": 3,
+    "caller_id_name": "Front Desk",
+    "caller_id_number": "15105550100",
+    "destination": "5000",
+    "accountcode": "store.pbx.example.com",
+    "avmd": true
+  }
+}
+```
+
+As in the GUI, each call is scheduled in FreeSWITCH (`sched_api`) in a group
+named after the broadcast's UUID. The number is dialed through the domain's
+dialplan, so the outbound routes decide the gateway, and an answered call is
+transferred to `broadcast_destination_data`. The first call starts after
+`broadcast_start_time` seconds (3 when not set). When both
+`broadcast_concurrent_limit` and `broadcast_timeout` are set, every
+`broadcast_concurrent_limit` calls the start time moves on by
+`broadcast_timeout` seconds; otherwise **all calls start at the same time**.
+`202` means the calls were scheduled, not that anyone was reached; see
+[Active calls](#active-calls) and [Call records](#call-records).
+
+Start is refused with `409 not_startable` (and per-field `details`) when:
+
+- the broadcast has no caller ID number, no destination or no phone numbers;
+- it has more than 500 phone numbers. The GUI has no limit; this one is
+  fixed in the API (`api_call_broadcasts::max_phone_numbers`);
+- the destination is not an extension or destination of the domain;
+- a saved value (for example one entered in the GUI) has characters that
+  cannot be put safely in the command.
+
+Nothing is scheduled in those cases. Other things to know:
+
+- A number that is in the list twice is called once.
+- `toll_allow` is sent empty, exactly as the GUI's start does;
+  `broadcast_toll_allow` is not used.
+- Starting twice schedules every call twice. The API does not know whether
+  a broadcast is running.
+- If FreeSWITCH stops accepting commands part way, the answer is `502` or
+  `503` and `details.scheduled` has the number of calls that were
+  scheduled; use stop to cancel them.
+
+### Stop
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/call_broadcasts/3f2b6c1e-9a47-4d0b-8e5c-7a1d2b3c4d5e/stop?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY"
+```
+
+`200` with `{"data": {"call_broadcast_uuid": "...", "status": "<FreeSWITCH's reply>"}}`.
+Cancels the calls of the broadcast that have not started yet (`sched_del`).
+Calls that are ringing or in progress are not hung up; end those with
+`DELETE /v1/active_calls/{uuid}`.
+
+### Delete
+
+`204`. Removes the saved broadcast. It does not cancel scheduled calls; stop
+the broadcast first.
+
+---
+
 ## Worked example: a complete tenant
 
 Two phones that ring together on one inbound number, with outbound calling
@@ -3356,22 +5124,21 @@ allow the PBX's address on the carrier side.
 
 ## Not covered by v1
 
-- Recordings and music on hold (uploading audio), phrases, and creating
-  greetings from text.
 - Groups and permissions themselves (users can be put in existing groups).
 - Contacts, user settings, passkeys and two-factor secrets.
 - Default and domain settings.
 - Sending faxes, the fax queue and received fax files.
-- Voicemail messages and greetings.
 - Conference users, sessions and recordings.
-- Call recordings (listing or downloading) and call record details beyond
-  the summary columns.
-- Bridges, call block, call broadcast, paging, follow me and call forward
-  settings on extensions.
+- Recordings made by phone, until the GUI's Recordings page has been opened
+  once (that page is what adds them to the list).
+- Creating voicemail greetings or music from text; resending or transcribing
+  voicemail messages.
+- Global (all-domain) phrases, call block entries and time conditions.
 - Number ranges and patterns on destinations; the enum, freetdm and xmpp
   outbound route types.
 - Gateways on installs that load them from XML files (the
   `switch > sip_profiles` setting).
+- HTTP range requests on audio downloads (the whole file is always sent).
 
 Each section above, and the comment at the top of each class in
 `resources/classes`, lists what that resource leaves out.

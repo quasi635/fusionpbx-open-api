@@ -6,11 +6,22 @@
  * Call detail records (CDR), read-only.
  *
  *   GET /v1/call_records?start=2026-11-27T00:00:00Z&direction=inbound&missed=true
+ *   GET /v1/call_records/<uuid>?details=true
+ *   GET /v1/call_records/<uuid>/recording
  *
  * Follows app/xml_cdr/xml_cdr.php and xml_cdr_inc.php: the same permissions
  * (xml_cdr_view, the per-column permissions, xml_cdr_b_leg, xml_cdr_lose_race
  * and xml_cdr_cc_agent_leg), and the same rule that a user without
  * xml_cdr_domain only sees the calls of the extensions assigned to them.
+ *
+ * details=true adds what app/xml_cdr/xml_cdr_details.php shows, with that
+ * page's permissions: the call flow summary (built by the xml_cdr and
+ * destinations classes, as on the page), the transcript, and a fixed list of
+ * the channel variables (xml_cdr_variables) and the audio statistics
+ * (xml_cdr_call_stats) from the stored json record.
+ *
+ * The recording follows app/xml_cdr/download.php and xml_cdr::download(),
+ * with the permissions the GUI uses to show its play and download buttons.
  *
  * Differences from the GUI:
  * - The list always has a time window on start_stamp; the last 24 hours when
@@ -18,11 +29,20 @@
  * - Like the GUI, the rows are not counted in full: the total stops at the
  *   "cdr > limit" setting. meta.total_capped and meta.has_more tell the
  *   client when there is more.
+ * - The details and the recording are only given for a call the list would
+ *   show to the user (assigned extensions, legs); the GUI pages only check
+ *   the domain.
+ * - A recording is only sent from the current domain's recordings directory
+ *   and only as wav, mp3 or ogg; the GUI allows the whole recordings
+ *   directory. HTTP range requests are not supported.
  *
- * Left out: the raw xml/json record, the call flow, call logs, transcripts,
- * recording download, custom "cdr > field" columns, statistics, the archive
- * database ("cdr > archive_database"), listing all domains (xml_cdr_all) and
- * deleting records.
+ * Left out: the raw xml/json record and every variable not listed in
+ * detail_variables (SIP authentication, SDP, headers, dialed digits, pin
+ * numbers), the channel data, the application log, the raw call flow, call
+ * logs, records kept as xml or only in the xml_cdr archive directory, queuing
+ * a transcription or a summary, custom "cdr > field" columns, statistics, the
+ * archive database ("cdr > archive_database"), listing all domains
+ * (xml_cdr_all) and deleting records.
  */
 class api_call_records extends api_resource {
 
@@ -80,6 +100,47 @@ class api_call_records extends api_resource {
 		'offset' => null,
 		'domain_uuid' => null,
 	];
+
+	/**
+	 * The channel variables of the stored record that details=true returns.
+	 * Anything else in the record is never sent: it holds SIP authentication
+	 * data, SDP, provider headers, dialed digits and application arguments.
+	 */
+	const detail_variables = [
+		//the call and its legs
+		'uuid', 'call_uuid', 'bridge_uuid', 'signal_bond', 'originate_signal_bond', 'originating_leg_uuid',
+		'originated_legs', 'last_bridge_to', 'channel_name', 'direction', 'call_direction', 'domain_name',
+		'user_context', 'extension_uuid', 'ring_group_uuid', 'ivr_menu_uuid', 'call_center_queue_uuid',
+		'accountcode', 'last_app', 'missed_call',
+		//caller id
+		'caller_id_name', 'caller_id_number', 'caller_destination', 'callee_id_name', 'callee_id_number',
+		'effective_caller_id_name', 'effective_caller_id_number', 'outbound_caller_id_name',
+		'outbound_caller_id_number', 'origination_callee_id_name',
+		//codecs
+		'read_codec', 'read_rate', 'write_codec', 'write_rate', 'original_read_codec', 'original_read_rate',
+		'rtp_use_codec_name', 'rtp_use_codec_rate', 'rtp_use_codec_ptime', 'rtp_use_codec_channels',
+		'ep_codec_string', 'absolute_codec_string', 'dtmf_type',
+		//how the call ended
+		'hangup_cause', 'hangup_cause_q850', 'sip_hangup_disposition', 'sip_hangup_phrase', 'sip_term_status',
+		'sip_term_cause', 'sip_invite_failure_status', 'sip_invite_failure_phrase', 'proto_specific_hangup_cause',
+		'bridge_hangup_cause', 'last_bridge_hangup_cause', 'originate_disposition', 'originate_failed_cause',
+		'endpoint_disposition', 'DIALSTATUS',
+		//network and device
+		'sip_user_agent', 'sofia_profile_name', 'sip_call_id', 'sip_network_ip', 'sip_network_port',
+		'sip_received_ip', 'sip_received_port', 'sip_via_protocol', 'sip_nat_detected', 'sip_local_network_addr',
+		'remote_media_ip', 'remote_media_port', 'local_media_ip', 'local_media_port', 'advertised_media_ip',
+		'sip_from_user', 'sip_from_host', 'sip_to_user', 'sip_to_host', 'sip_req_user', 'sip_req_host',
+		//times
+		'start_stamp', 'answer_stamp', 'end_stamp', 'start_epoch', 'answer_epoch', 'end_epoch', 'duration',
+		'mduration', 'billsec', 'billmsec', 'waitsec', 'answersec', 'progresssec', 'progress_mediasec',
+		'hold_accum_seconds',
+		//audio quality
+		'rtp_audio_in_mos', 'rtp_audio_in_quality_percentage', 'rtp_audio_in_packet_count',
+		'rtp_audio_in_skip_packet_count', 'rtp_audio_in_flaw_total', 'rtp_audio_in_jitter_min_variance',
+		'rtp_audio_in_jitter_max_variance', 'rtp_audio_in_jitter_loss_rate', 'rtp_audio_out_packet_count',
+	];
+
+	const uuid_pattern = '/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/';
 
 	const directions = ['inbound', 'outbound', 'local'];
 	const statuses = ['answered', 'missed', 'no_answer', 'voicemail', 'cancelled', 'busy', 'failed'];
@@ -207,7 +268,7 @@ class api_call_records extends api_resource {
 			}
 		}
 		$extension_uuid = $this->filter('extension_uuid');
-		if ($extension_uuid !== null && !preg_match('/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/', $extension_uuid)) {
+		if ($extension_uuid !== null && !preg_match(self::uuid_pattern, $extension_uuid)) {
 			throw new api_exception(400, 'invalid_parameter', "The 'extension_uuid' parameter must be a UUID.");
 		}
 		$extension = $this->filter('extension');
@@ -266,11 +327,20 @@ class api_call_records extends api_resource {
 
 	/**
 	 * GET /v1/call_records/<uuid>
-	 * The same columns as the list. A call the user may not see gives 404.
+	 * GET /v1/call_records/<uuid>?details=true
+	 * The same columns as the list, and with details=true what the GUI's
+	 * details page shows. A call the user may not see gives 404.
 	 */
 	public function show(string $id): void {
 		$this->require_permission('xml_cdr_view');
-		if (!preg_match('/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/', $id)) {
+		$details = $this->filter('details');
+		if ($details !== null && $details !== 'true' && $details !== 'false') {
+			throw new api_exception(400, 'invalid_parameter', "The 'details' parameter must be 'true' or 'false'.");
+		}
+		if ($details === 'true') {
+			$this->require_permission('xml_cdr_details');
+		}
+		if (!preg_match(self::uuid_pattern, $id)) {
 			throw new api_exception(404, 'not_found', 'Call record not found.');
 		}
 
@@ -287,7 +357,277 @@ class api_call_records extends api_resource {
 		if (empty($row) || !is_array($row)) {
 			throw new api_exception(404, 'not_found', 'Call record not found.');
 		}
+		if ($details === 'true') {
+			$row['details'] = $this->details($id, $where, $parameters);
+		}
 		api_response::data($row);
+	}
+
+	/**
+	 * GET /v1/call_records/<uuid>/recording
+	 * The recording of the call as a file. The GUI shows its play and download
+	 * buttons with xml_cdr_recording and one of xml_cdr_recording_play and
+	 * xml_cdr_recording_download.
+	 */
+	public function member_get(string $id, string $name): void {
+		if ($name !== 'recording') {
+			throw new api_exception(404, 'not_found', 'Resource not found.');
+		}
+		$this->require_permission('xml_cdr_view');
+		$this->require_permission('xml_cdr_recording');
+		if (!permission_exists('xml_cdr_recording_play') && !permission_exists('xml_cdr_recording_download')) {
+			throw new api_exception(403, 'forbidden', "This user does not have the 'xml_cdr_recording_download' permission.");
+		}
+		if (!preg_match(self::uuid_pattern, $id)) {
+			throw new api_exception(404, 'not_found', 'Call record not found.');
+		}
+
+		//only a call the list would show to the user
+		$parameters = [];
+		$where = $this->scope($parameters);
+		$row = null;
+		if ($where !== null) {
+			$sql = "select c.record_path, c.record_name from v_xml_cdr as c ";
+			$sql .= $where . "and c.xml_cdr_uuid = :xml_cdr_uuid ";
+			$parameters['xml_cdr_uuid'] = $id;
+			$row = $this->database->select($sql, $parameters, 'row');
+		}
+		if (empty($row) || !is_array($row)) {
+			throw new api_exception(404, 'not_found', 'Call record not found.');
+		}
+		$file = $this->recording_file($row['record_path'], $row['record_name']);
+		api_response::file($file, api_response::audio_type(pathinfo($file, PATHINFO_EXTENSION)), (string)$row['record_name']);
+	}
+
+	/**
+	 * The real path of a recording, or 404. The path and the name come from
+	 * the call record, which FreeSWITCH writes from channel variables, so the
+	 * file must be an audio file inside the recordings directory of the
+	 * current domain: <switch recordings>/<domain name>.
+	 */
+	protected function recording_file($record_path, $record_name): string {
+		$record_path = trim((string)$record_path);
+		$record_name = trim((string)$record_name);
+		$directory = (string)$this->settings->get('switch', 'recordings', '');
+		if ($record_path === '' || $directory === ''
+			|| !preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]*$/', (string)$this->domain_name)
+			|| !preg_match('/^[^\/\\\\\x00-\x1f]+\.(wav|mp3|ogg)$/i', $record_name)
+			|| $record_name[0] === '.') {
+			throw new api_exception(404, 'not_found', 'Recording not found.');
+		}
+		try {
+			$file = $this->file_within($record_path . '/' . $record_name, $directory . '/' . $this->domain_name);
+		}
+		catch (api_exception $e) {
+			throw new api_exception(404, 'not_found', 'Recording not found.');
+		}
+		//the real file, after symbolic links, must be audio as well
+		if (api_response::audio_type(pathinfo($file, PATHINFO_EXTENSION)) === null) {
+			throw new api_exception(404, 'not_found', 'Recording not found.');
+		}
+		return $file;
+	}
+
+	/**
+	 * What xml_cdr_details.php shows beyond the list columns.
+	 *
+	 * @param string $id         The call record, already found with $where
+	 * @param string $where      The scope the record was found with
+	 * @param array  $parameters The parameters of $where and xml_cdr_uuid
+	 */
+	private function details(string $id, string $where, array $parameters): array {
+		//the values the page reads from the call record
+		$sql = "select c.direction, c.status, c.call_disposition, c.json, c.call_flow from v_xml_cdr as c ";
+		$sql .= $where . "and c.xml_cdr_uuid = :xml_cdr_uuid ";
+		$record = $this->database->select($sql, $parameters, 'row');
+		$record = is_array($record) ? $record : [];
+
+		//the json record and the call flow are in their own tables unless they were saved with the call record
+		$related = ['domain_uuid' => $this->domain_uuid, 'xml_cdr_uuid' => $id];
+		$json = trim((string)($record['json'] ?? ''));
+		if ($json === '') {
+			$sql = "select json from v_xml_cdr_json where xml_cdr_uuid = :xml_cdr_uuid and domain_uuid = :domain_uuid limit 1 ";
+			$json = trim((string)$this->database->select($sql, $related, 'column'));
+		}
+		$call_flow = trim((string)($record['call_flow'] ?? ''));
+		if ($call_flow === '') {
+			$sql = "select call_flow from v_xml_cdr_flow where xml_cdr_uuid = :xml_cdr_uuid and domain_uuid = :domain_uuid limit 1 ";
+			$call_flow = trim((string)$this->database->select($sql, $related, 'column'));
+		}
+		$call_details = null;
+		if ($json !== '') {
+			$call_details = json_decode($json, true);
+			if (!is_array($call_details)) {
+				$call_details = json_decode(stripslashes($json), true);
+			}
+		}
+		$call_details = is_array($call_details) ? $call_details : null;
+		$variables = is_array($call_details['variables'] ?? null) ? $call_details['variables'] : [];
+
+		//the page's summary
+		$details = [];
+		if (permission_exists('xml_cdr_call_disposition')) {
+			$details['call_disposition'] = $record['call_disposition'] ?? null;
+		}
+		if (($record['direction'] ?? '') === 'outbound') {
+			$details['outbound_caller_id_name'] = $this->variable($variables, 'outbound_caller_id_name');
+			$details['outbound_caller_id_number'] = $this->variable($variables, 'outbound_caller_id_number');
+		}
+		$details['call_flow'] = $this->call_flow($record, $call_details, $call_flow);
+		$details['transcription'] = $this->transcription($id);
+
+		//the audio statistics
+		if (permission_exists('xml_cdr_call_stats')) {
+			$details['call_stats'] = null;
+			$audio = $call_details['call-stats']['audio'] ?? null;
+			if (is_array($audio)) {
+				foreach ($audio as $side => $values) {
+					if (!is_string($side) || !is_array($values)) {
+						continue;
+					}
+					foreach ($values as $key => $value) {
+						if (is_scalar($value)) {
+							$details['call_stats'][$side][$key] = urldecode((string)$value);
+						}
+					}
+				}
+			}
+		}
+
+		//the listed channel variables; the page shows the variables with this permission
+		if (permission_exists('xml_cdr_variables')) {
+			$details['variables'] = null;
+			foreach (self::detail_variables as $key) {
+				$value = $this->variable($variables, $key);
+				if ($value !== null) {
+					$details['variables'][$key] = $value;
+				}
+			}
+		}
+		return $details;
+	}
+
+	/**
+	 * A channel variable as the page shows it, null when it is not set.
+	 */
+	private function variable(array $variables, string $key): ?string {
+		$value = $variables[$key] ?? null;
+		if (is_array($value)) {
+			$value = implode(array_filter($value, 'is_scalar'));
+		}
+		if (!is_scalar($value)) {
+			return null;
+		}
+		$value = urldecode((string)$value);
+		return $value === '' ? null : $value;
+	}
+
+	/**
+	 * The call flow summary of the details page: each application the call
+	 * went through. Built by xml_cdr::call_flow_summary() like the page.
+	 */
+	private function call_flow(array $record, ?array $call_details, string $call_flow): array {
+		$summary = [];
+		//the class reads this for its debug output and sets the default time zone
+		unset($_REQUEST['debug']);
+		$default_time_zone = date_default_timezone_get();
+		ob_start();
+		try {
+			$setting_array = ['database' => $this->database, 'settings' => $this->settings, 'domain_uuid' => $this->domain_uuid, 'domain_name' => $this->domain_name, 'user_uuid' => $this->user_uuid];
+			$setting_array['destinations'] = new destinations($setting_array);
+			$xml_cdr = new xml_cdr($setting_array);
+			$xml_cdr->call_direction = (string)($record['direction'] ?? '');
+			$xml_cdr->status = (string)($record['status'] ?? '');
+			if ($call_flow === '') {
+				//get the call flow from the json record
+				$xml_cdr->call_details = $call_details;
+				$call_flow_array = $call_details === null ? null : $xml_cdr->call_flow();
+			}
+			else {
+				$call_flow_array = json_decode($call_flow, true);
+			}
+			$summary = $xml_cdr->call_flow_summary(is_array($call_flow_array) ? $call_flow_array : []);
+		}
+		catch (Throwable $e) {
+			error_log('api: call flow summary failed: ' . $e->getMessage());
+			$summary = [];
+		}
+		ob_end_clean();
+		date_default_timezone_set($default_time_zone);
+
+		//the page's columns, without the links to the GUI
+		$time_zone = $this->time_zone();
+		$rows = [];
+		foreach (is_array($summary) ? $summary : [] as $row) {
+			$item = [];
+			$item['application'] = $this->text($row['application_name'] ?? null);
+			$item['application_label'] = $this->text($row['application_label'] ?? null);
+			$item['source_number'] = $this->text($row['source_number'] ?? null);
+			$item['source_uuid'] = $this->text($row['source_uuid'] ?? null);
+			$item['destination_number'] = $this->text($row['destination_number'] ?? null);
+			$item['destination_uuid'] = $this->text($row['destination_uuid'] ?? null);
+			$item['destination_label'] = $this->text($row['destination_label'] ?? null);
+			$item['status'] = $this->text($row['destination_status'] ?? null);
+			foreach (['start' => 'start_epoch', 'end' => 'end_epoch'] as $name => $key) {
+				$epoch = is_numeric($row[$key] ?? null) ? (int)$row[$key] : 0;
+				$item[$name . '_epoch'] = $epoch > 0 ? $epoch : null;
+				$item[$name . '_stamp'] = $epoch > 0 ? (new DateTimeImmutable('@' . $epoch))->setTimezone($time_zone)->format(DATE_ATOM) : null;
+			}
+			$item['duration_seconds'] = is_numeric($row['duration_seconds'] ?? null) ? (int)$row['duration_seconds'] : null;
+			$rows[] = $item;
+		}
+		return $rows;
+	}
+
+	/**
+	 * A value of the call flow summary as text, null when empty.
+	 */
+	private function text($value): ?string {
+		$value = is_scalar($value) ? trim(urldecode((string)$value)) : '';
+		return $value === '' ? null : $value;
+	}
+
+	/**
+	 * True when the GUI shows transcripts: transcribe > enabled with an engine.
+	 */
+	protected function transcribe_enabled(): bool {
+		return filter_var($this->settings->get('transcribe', 'enabled', false), FILTER_VALIDATE_BOOLEAN)
+			&& !empty($this->settings->get('transcribe', 'engine', ''));
+	}
+
+	/**
+	 * The transcript of a call's recording as the details page shows it: the
+	 * spoken segments and the summary. Null when transcription is not in use
+	 * or the call has no transcript.
+	 */
+	protected function transcription(string $xml_cdr_uuid): ?array {
+		if (!$this->transcribe_enabled()) {
+			return null;
+		}
+		$sql = "select transcript_json, transcript_summary from v_xml_cdr_transcripts ";
+		$sql .= "where xml_cdr_uuid = :xml_cdr_uuid and domain_uuid = :domain_uuid limit 1 ";
+		$row = $this->database->select($sql, ['xml_cdr_uuid' => $xml_cdr_uuid, 'domain_uuid' => $this->domain_uuid], 'row');
+		if (empty($row) || !is_array($row)) {
+			return null;
+		}
+		$transcript = json_decode((string)($row['transcript_json'] ?? ''), true);
+		$segments = [];
+		foreach (is_array($transcript['segments'] ?? null) ? $transcript['segments'] : [] as $segment) {
+			if (!is_array($segment) || !is_scalar($segment['text'] ?? null)) {
+				continue;
+			}
+			$segments[] = [
+				'speaker' => is_scalar($segment['speaker'] ?? null) ? (string)$segment['speaker'] : null,
+				'start' => is_numeric($segment['start'] ?? null) ? (float)$segment['start'] : null,
+				'end' => is_numeric($segment['end'] ?? null) ? (float)$segment['end'] : null,
+				'text' => trim((string)$segment['text']),
+			];
+		}
+		$summary = trim((string)($row['transcript_summary'] ?? ''));
+		if (empty($segments) && $summary === '') {
+			return null;
+		}
+		return ['segments' => $segments, 'summary' => $summary === '' ? null : $summary];
 	}
 
 	/**
@@ -298,7 +638,7 @@ class api_call_records extends api_resource {
 	 *
 	 * @return string|null Null when the user may not see any call
 	 */
-	private function scope(array &$parameters): ?string {
+	protected function scope(array &$parameters): ?string {
 		$where = "where c.domain_uuid = :domain_uuid ";
 		$parameters['domain_uuid'] = $this->domain_uuid;
 
@@ -370,7 +710,7 @@ class api_call_records extends api_resource {
 	/**
 	 * A query parameter as a trimmed string, null when it was not sent or is empty.
 	 */
-	private function filter(string $name): ?string {
+	protected function filter(string $name): ?string {
 		$value = $this->request->query[$name] ?? '';
 		$value = is_string($value) ? trim($value) : '';
 		return $value === '' ? null : $value;
@@ -379,7 +719,7 @@ class api_call_records extends api_resource {
 	/**
 	 * The domain's time zone, used for a date-time sent without an offset.
 	 */
-	private function time_zone(): DateTimeZone {
+	protected function time_zone(): DateTimeZone {
 		try {
 			return new DateTimeZone((string)$this->settings->get('domain', 'time_zone', date_default_timezone_get()));
 		}
@@ -391,7 +731,7 @@ class api_call_records extends api_resource {
 	/**
 	 * Parse an ISO 8601 date or date-time.
 	 */
-	private function date_time(string $name, string $value, DateTimeZone $time_zone): DateTimeImmutable {
+	protected function date_time(string $name, string $value, DateTimeZone $time_zone): DateTimeImmutable {
 		//an unencoded + in a query string arrives as a space
 		$value = preg_replace('/(\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?) (\d{2}:?\d{2})$/', '$1+$2', $value);
 		$pattern = '/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?$/';
@@ -413,7 +753,7 @@ class api_call_records extends api_resource {
 	/**
 	 * Send the list with the window that was used.
 	 */
-	private function respond(array $rows, int $total, int $limit, int $offset, bool $total_capped, bool $has_more, DateTimeImmutable $start, ?DateTimeImmutable $end): void {
+	protected function respond(array $rows, int $total, int $limit, int $offset, bool $total_capped, bool $has_more, DateTimeImmutable $start, ?DateTimeImmutable $end): void {
 		api_response::send(200, [
 			'data' => $rows,
 			'meta' => [

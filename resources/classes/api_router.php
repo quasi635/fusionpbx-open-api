@@ -8,6 +8,10 @@
  *   GET    /v1/<resource>/<uuid>   show()
  *   PUT    /v1/<resource>/<uuid>   update()   (PATCH is the same)
  *   DELETE /v1/<resource>/<uuid>   delete()
+ *
+ * Some resources have something more under a record, such as its audio file:
+ *   GET    /v1/<resource>/<uuid>/<name>   member_get($id, $name)
+ *   POST   /v1/<resource>/<uuid>/<name>   member_post($id, $name)
  */
 class api_router {
 
@@ -22,12 +26,20 @@ class api_router {
 		'users' => 'api_users',
 		'extensions' => 'api_extensions',
 		'voicemails' => 'api_voicemails',
+		'voicemail_messages' => 'api_voicemail_messages',
+		'voicemail_greetings' => 'api_voicemail_greetings',
 		'devices' => 'api_devices',
 		'device_profiles' => 'api_device_profiles',
 		'gateways' => 'api_gateways',
 		'outbound_routes' => 'api_outbound_routes',
+		'bridges' => 'api_bridges',
 		'destinations' => 'api_destinations',
+		'call_block' => 'api_call_block',
 		'ring_groups' => 'api_ring_groups',
+		'paging_groups' => 'api_paging_groups',
+		'recordings' => 'api_recordings',
+		'music_on_hold' => 'api_music_on_hold',
+		'phrases' => 'api_phrases',
 		'ivr_menus' => 'api_ivr_menus',
 		'time_conditions' => 'api_time_conditions',
 		'call_flows' => 'api_call_flows',
@@ -38,8 +50,10 @@ class api_router {
 		'call_center_queues' => 'api_call_center_queues',
 		'call_center_agents' => 'api_call_center_agents',
 		'call_records' => 'api_call_records',
+		'call_recordings' => 'api_call_recordings',
 		'active_calls' => 'api_active_calls',
 		'calls' => 'api_calls',
+		'call_broadcasts' => 'api_call_broadcasts',
 	];
 
 	private $database;
@@ -77,10 +91,14 @@ class api_router {
 		//find the resource
 		$name = array_shift($segments);
 		$id = array_shift($segments);
+		$member = array_shift($segments);
 		if (!isset(self::resources[$name]) || !empty($segments)) {
 			throw new api_exception(404, 'not_found', 'Resource not found.');
 		}
 		if ($id !== null && !is_uuid($id)) {
+			throw new api_exception(404, 'not_found', 'Resource not found.');
+		}
+		if ($member !== null && !preg_match('/^[a-z][a-z0-9_]{0,31}$/', $member)) {
 			throw new api_exception(404, 'not_found', 'Resource not found.');
 		}
 		$class = self::resources[$name];
@@ -88,7 +106,11 @@ class api_router {
 
 		//call the method
 		$method = $request->method;
-		if ($id === null) {
+		if ($member !== null) {
+			if ($method === 'GET') { $resource->member_get($id, $member); }
+			if ($method === 'POST') { $resource->member_post($id, $member); }
+		}
+		elseif ($id === null) {
 			if ($method === 'GET') { $resource->index(); }
 			if ($method === 'POST') { $resource->create(); }
 		}

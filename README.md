@@ -45,14 +45,22 @@ and usually `search`) and `GET /v1/<resource>/{uuid}`. Writes:
 | --- | --- | --- |
 | `domains` | Tenants | create, update, rename, delete (with confirmation) |
 | `users` | GUI logins and their groups | create, update, delete |
-| `extensions` | SIP accounts, each with a voicemail box | create, update, delete |
+| `extensions` | SIP accounts, each with a voicemail box; call forward, follow me and do not disturb | create, update, delete |
 | `voicemails` | Voicemail boxes | update |
+| `voicemail_messages` | Messages in a box, with audio download | mark saved/new, delete |
+| `voicemail_greetings` | A box's recorded greetings | upload, update, select, delete |
 | `devices` | Phones, with lines, keys and settings | create, update, delete |
 | `device_profiles` | Shared key and setting sets for phones | create, update, delete |
 | `gateways` | Trunks | create, update, delete |
 | `outbound_routes` | Which dialed numbers go to which trunk | create, limited update, delete |
 | `destinations` | Inbound, local and caller ID numbers | create, update, delete |
+| `call_block` | Blocked caller IDs | create, update, delete |
+| `bridges` | Named dial strings | create, update, delete |
 | `ring_groups` | Numbers that ring several phones | create, update, delete |
+| `paging_groups` | Numbers that page several phones | create, update, delete |
+| `recordings` | Audio prompts | upload, create from text, update, delete, download |
+| `music_on_hold` | Hold music categories and files | upload, update, delete, download |
+| `phrases` | Sequences of audio steps | create, update, delete |
 | `ivr_menus` | Auto attendants | create, update, delete |
 | `time_conditions` | Routing by time of day and holidays | create, update, delete |
 | `call_flows` | Day/night style toggles | create, update, delete |
@@ -60,9 +68,11 @@ and usually `search`) and `GET /v1/<resource>/{uuid}`. Writes:
 | `conferences` | Simple conference rooms | create, update, delete |
 | `conference_centers`, `conference_rooms` | Conference centers and their rooms | create, update, delete |
 | `call_center_queues`, `call_center_agents` | Call center queues, tiers and agents | create, update, delete |
-| `call_records` | Call history | read only |
+| `call_records` | Call history, details and recording download | read only |
+| `call_recordings` | Recorded calls | download, delete |
 | `active_calls` | Calls in progress | list, hang up (DELETE) |
 | `calls` | Click to call | create (starts a call) |
+| `call_broadcasts` | Outbound calling campaigns | create, update, delete, start, stop |
 
 Each action needs `<prefix>view`, `add`, `edit` or `delete`. Individual
 fields need the same permission the GUI asks for (for example an extension's

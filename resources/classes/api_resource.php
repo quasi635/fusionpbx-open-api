@@ -30,6 +30,17 @@ abstract class api_resource {
 	public function update(string $id): void { $this->not_allowed(); }
 	public function delete(string $id): void { $this->not_allowed(); }
 
+	/**
+	 * GET and POST /v1/<resource>/<uuid>/<name>, for something under a record
+	 * such as its audio file. $name is lower case letters, digits and _.
+	 */
+	public function member_get(string $id, string $name): void { $this->no_member(); }
+	public function member_post(string $id, string $name): void { $this->no_member(); }
+
+	private function no_member(): void {
+		throw new api_exception(404, 'not_found', 'Resource not found.');
+	}
+
 	private function not_allowed(): void {
 		throw new api_exception(405, 'method_not_allowed', 'Method not allowed.');
 	}
@@ -182,6 +193,54 @@ abstract class api_resource {
 	protected function xml_attribute($value): string {
 		$value = preg_replace('/\$\{[^}]+\}/', '', (string)$value);
 		return htmlspecialchars($value, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+	}
+
+	/**
+	 * Check an uploaded audio file and return it, or stop with an error.
+	 *
+	 * @param string $part       The name of the multipart form part
+	 * @param array  $extensions Allowed file extensions, lower case
+	 * @param bool   $required   Stop with 422 when the part was not sent
+	 *
+	 * @return array|null name (base name with only safe characters), tmp_name, size, extension
+	 */
+	protected function uploaded_audio(string $part, array $extensions = ['wav', 'mp3', 'ogg'], bool $required = true): ?array {
+		$file = $this->request->file($part);
+		if ($file === null) {
+			if ($required) {
+				throw new api_exception(422, 'validation_failed', "Send the audio file as multipart/form-data in a part named '$part'.");
+			}
+			return null;
+		}
+		if (!in_array($file['extension'], $extensions, true)) {
+			throw new api_exception(422, 'validation_failed', 'The file must be one of: ' . implode(', ', $extensions) . '.');
+		}
+		if ($file['size'] < 1) {
+			throw new api_exception(422, 'validation_failed', 'The file is empty.');
+		}
+		//keep letters, digits, space, dot, dash and underscore; the name must not start with a dot
+		$name = preg_replace('/[^A-Za-z0-9._ -]/', '_', $file['name']);
+		$name = ltrim($name, '. ');
+		if ($name === '' || strlen($name) > 200) {
+			throw new api_exception(422, 'validation_failed', 'The file name is not usable.');
+		}
+		$file['name'] = $name;
+		return $file;
+	}
+
+	/**
+	 * Stop with 404 unless the file is inside the directory. Use before
+	 * sending or deleting a file whose path comes from the database.
+	 *
+	 * @return string The real path of the file
+	 */
+	protected function file_within(string $path, string $directory): string {
+		$real_directory = realpath($directory);
+		$real_path = realpath($path);
+		if ($real_directory === false || $real_path === false || !is_file($real_path) || strpos($real_path, $real_directory . DIRECTORY_SEPARATOR) !== 0) {
+			throw new api_exception(404, 'not_found', 'File not found.');
+		}
+		return $real_path;
 	}
 
 }
