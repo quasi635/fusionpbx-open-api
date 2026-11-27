@@ -7,8 +7,9 @@
  * defaults and the same follow-up work after a change (cache, ACL reload,
  * directory XML, provisioning files).
  *
- * Not handled here: the voicemail box, user assignment and device lines the
- * GUI page can create alongside an extension.
+ * Creating an extension also creates its voicemail box and deleting one
+ * removes the box. Devices are a separate resource (api_devices). Assigning
+ * users to an extension is not handled.
  */
 class api_extensions extends api_resource {
 
@@ -127,10 +128,18 @@ class api_extensions extends api_resource {
 
 	/**
 	 * POST /v1/extensions
+	 * The optional "voicemail" field is false for no voicemail box, or an object
+	 * of api_voicemails fields such as {"voicemail_mail_to": "a@example.com"}.
 	 */
 	public function create(): void {
 		$this->require_permission('extension_add');
-		$input = $this->input();
+		$body = $this->request->body;
+		$voicemail_option = $body['voicemail'] ?? true;
+		unset($body['voicemail']);
+		if (!is_bool($voicemail_option) && !(is_array($voicemail_option) && !array_is_list($voicemail_option))) {
+			throw new api_exception(422, 'validation_failed', "The 'voicemail' field must be true, false or an object.");
+		}
+		$input = $this->input($body);
 
 		//the extension number is required
 		if (!isset($input['extension']) || $input['extension'] === '') {
@@ -178,14 +187,35 @@ class api_extensions extends api_resource {
 			$record['mwi_account'] .= '@' . $this->domain_name;
 		}
 
+		//add a voicemail box, as the GUI does; the box number is the alias when there is one
+		$array = ['extensions' => [$record]];
+		$voicemail = null;
+		$voicemail_id = !empty($record['number_alias']) ? $record['number_alias'] : $record['extension'];
+		if ($voicemail_option !== false && is_numeric($voicemail_id) && is_dir(dirname(__DIR__, 4) . '/app/voicemails')) {
+			$this->require_permission('voicemail_add');
+			$voicemails = $this->resource('api_voicemails');
+			$voicemail = $voicemails->record($voicemail_id, is_array($voicemail_option) ? $voicemail_option : [], $record['description'] ?? '');
+			$array['voicemails'] = [$voicemail];
+		}
+
 		//save
-		$this->save(['extensions' => [$record]], self::app_name, self::app_uuid);
+		$this->save($array, self::app_name, self::app_uuid);
 		$row = $this->find($extension_uuid, true);
+		if ($voicemail !== null) {
+			$voicemails->make_directory($voicemail_id);
+		}
 		$this->after_change([$row], isset($input['cidr']));
 
 		//a new extension always returns its password, so the caller can provision a phone
 		if (!array_key_exists('password', $row)) {
 			$row['password'] = $record['password'];
+		}
+		if ($voicemail !== null) {
+			$row['voicemail'] = [
+				'voicemail_uuid' => $voicemail['voicemail_uuid'],
+				'voicemail_id' => $voicemail['voicemail_id'],
+				'voicemail_password' => $voicemail['voicemail_password'],
+			];
 		}
 		api_response::data($row, 201);
 	}
@@ -197,7 +227,7 @@ class api_extensions extends api_resource {
 	public function update(string $id): void {
 		$this->require_permission('extension_edit');
 		$before = $this->find($id, true);
-		$input = $this->input();
+		$input = $this->input($this->request->body);
 		if (empty($input)) {
 			throw new api_exception(422, 'validation_failed', 'No fields to update.');
 		}
@@ -244,9 +274,9 @@ class api_extensions extends api_resource {
 	}
 
 	/**
-	 * DELETE /v1/extensions/<uuid>
-	 * Removes the extension with its user assignments, follow me, settings and
-	 * ring group memberships. The voicemail box is left in place.
+	 * DELETE /v1/extensions/<uuid>[?keep_voicemail=true]
+	 * Removes the extension with its user assignments, follow me, settings,
+	 * ring group memberships and voicemail box.
 	 */
 	public function delete(string $id): void {
 		$this->require_permission('extension_delete');
@@ -279,21 +309,17 @@ class api_extensions extends api_resource {
 		}
 
 		//delete, with temporary permissions for the related tables
-		$permissions = permissions::new();
-		foreach ($temporary as $name) {
-			$permissions->add($name, 'temp');
-		}
-		$this->database->app_name = self::app_name;
-		$this->database->app_uuid = self::app_uuid;
-		$this->database->delete($array);
-		foreach ($temporary as $name) {
-			$permissions->delete($name, 'temp');
-		}
+		$this->delete_rows($array, $temporary, self::app_name, self::app_uuid);
 
 		//confirm it has gone
 		$sql = "select count(*) from v_extensions where extension_uuid = :extension_uuid ";
 		if ((int)$this->database->select($sql, ['extension_uuid' => $id], 'column') !== 0) {
 			throw new api_exception(500, 'delete_failed', 'The extension could not be deleted.');
+		}
+
+		//delete the voicemail box, unless asked to keep it
+		if (($this->request->query['keep_voicemail'] ?? '') !== 'true' && permission_exists('voicemail_delete') && is_dir(dirname(__DIR__, 4) . '/app/voicemails')) {
+			$this->resource('api_voicemails')->remove(array_filter([$row['extension'], $row['number_alias']], 'is_numeric'));
 		}
 
 		$this->after_change([$row], !empty($row['cidr']));
@@ -337,54 +363,9 @@ class api_extensions extends api_resource {
 	/**
 	 * Validate the request body and return the fields to save.
 	 */
-	private function input(): array {
-		$input = [];
+	private function input(array $body): array {
 		$errors = [];
-		foreach ($this->request->body as $name => $value) {
-			//read-only fields are accepted and ignored so a fetched record can be sent back
-			if (in_array($name, self::read_only, true)) {
-				continue;
-			}
-			if (!isset(self::fields[$name])) {
-				$errors[$name] = 'Unknown field.';
-				continue;
-			}
-			[$type, $permission] = self::fields[$name];
-			if ($permission !== null && !permission_exists($permission)) {
-				throw new api_exception(403, 'forbidden', "Setting '$name' requires the '$permission' permission.");
-			}
-
-			//convert the value to what database::save() expects
-			if ($value === null) {
-				$input[$name] = '';
-			}
-			elseif ($type === 'boolean') {
-				if (!is_bool($value)) {
-					$errors[$name] = 'Must be true or false.';
-					continue;
-				}
-				$input[$name] = $value ? 'true' : 'false';
-			}
-			elseif ($type === 'integer') {
-				if (!is_int($value) && !(is_string($value) && preg_match('/^\d{1,9}$/', $value))) {
-					$errors[$name] = 'Must be a whole number.';
-					continue;
-				}
-				$input[$name] = (string)$value;
-			}
-			else {
-				if (!is_string($value) && !is_int($value)) {
-					$errors[$name] = 'Must be a string.';
-					continue;
-				}
-				$value = trim((string)$value);
-				if (strlen($value) > 255 || preg_match('/[\x00-\x1f\x7f]/', $value)) {
-					$errors[$name] = 'Must be at most 255 characters with no control characters.';
-					continue;
-				}
-				$input[$name] = $value;
-			}
-		}
+		$input = $this->convert($body, self::fields, self::read_only, $errors);
 
 		//the extension and alias are used as the SIP user id
 		foreach (['extension', 'number_alias'] as $name) {
@@ -393,9 +374,7 @@ class api_extensions extends api_resource {
 			}
 		}
 
-		if (!empty($errors)) {
-			throw new api_exception(422, 'validation_failed', 'One or more fields are invalid.', $errors);
-		}
+		$this->stop_on_errors($errors);
 		return $input;
 	}
 
@@ -452,11 +431,18 @@ class api_extensions extends api_resource {
 			$extension->xml();
 		}
 
-		//write the provision files
-		if (!empty($this->settings->get('provision', 'path', '')) && is_dir(dirname(__DIR__, 4) . '/app/provision')) {
-			$provision = new provision(['settings' => $this->settings, 'domain_uuid' => $this->domain_uuid, 'domain_name' => $this->domain_name, 'user_uuid' => $this->user_uuid]);
-			$provision->write();
+		//write the provision files of the devices that have a line for the extension
+		$numbers = array_values(array_unique(array_column($rows, 'extension')));
+		$parameters = ['domain_uuid' => $this->domain_uuid];
+		$names = [];
+		foreach ($numbers as $i => $number) {
+			$names[] = ':user_id_' . $i;
+			$parameters['user_id_' . $i] = $number;
 		}
+		$sql = "select distinct device_uuid from v_device_lines ";
+		$sql .= "where domain_uuid = :domain_uuid and user_id in (" . implode(', ', $names) . ") ";
+		$devices = $this->database->select($sql, $parameters, 'all');
+		$this->write_provision(array_column(is_array($devices) ? $devices : [], 'device_uuid'));
 	}
 
 }

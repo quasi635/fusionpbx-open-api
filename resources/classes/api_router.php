@@ -18,7 +18,14 @@ class api_router {
 	 * api_resource in resources/classes and register it here.
 	 */
 	const resources = [
+		'domains' => 'api_domains',
 		'extensions' => 'api_extensions',
+		'voicemails' => 'api_voicemails',
+		'devices' => 'api_devices',
+		'ring_groups' => 'api_ring_groups',
+		'destinations' => 'api_destinations',
+		'gateways' => 'api_gateways',
+		'outbound_routes' => 'api_outbound_routes',
 	];
 
 	private $database;

@@ -9,6 +9,7 @@ abstract class api_resource {
 	protected $database;
 	protected $settings;
 	protected $request;
+	protected $context;
 	protected $domain_uuid;
 	protected $domain_name;
 	protected $user_uuid;
@@ -17,6 +18,7 @@ abstract class api_resource {
 		$this->database = $database;
 		$this->settings = $settings;
 		$this->request = $request;
+		$this->context = $context;
 		$this->domain_uuid = $context['domain_uuid'];
 		$this->domain_name = $context['domain_name'];
 		$this->user_uuid = $context['user_uuid'];
@@ -63,6 +65,113 @@ abstract class api_resource {
 		}
 		error_log('api: save failed: ' . json_encode($details, JSON_PARTIAL_OUTPUT_ON_ERROR));
 		throw new api_exception(500, 'save_failed', 'The change could not be saved.');
+	}
+
+	/**
+	 * Get another resource class for the same request, to reuse its logic.
+	 */
+	protected function resource(string $class): api_resource {
+		return new $class($this->database, $this->settings, $this->context, $this->request);
+	}
+
+	/**
+	 * Convert request fields to the values database::save() expects.
+	 *
+	 * @param array $body   Field name => value from the request
+	 * @param array $fields Field name => [type, permission needed to set it or null].
+	 *                      Types: string, boolean, integer
+	 * @param array $ignore Read-only field names that are accepted and skipped,
+	 *                      so a fetched record can be sent back
+	 * @param array $errors Receives field name => message for each invalid field
+	 *
+	 * @return array Field name => value
+	 */
+	protected function convert(array $body, array $fields, array $ignore, array &$errors): array {
+		$input = [];
+		foreach ($body as $name => $value) {
+			if (in_array($name, $ignore, true)) {
+				continue;
+			}
+			if (!isset($fields[$name])) {
+				$errors[$name] = 'Unknown field.';
+				continue;
+			}
+			[$type, $permission] = $fields[$name];
+			if ($permission !== null && !permission_exists($permission)) {
+				throw new api_exception(403, 'forbidden', "Setting '$name' requires the '$permission' permission.");
+			}
+			if ($value === null) {
+				$input[$name] = '';
+			}
+			elseif ($type === 'boolean') {
+				if (!is_bool($value)) {
+					$errors[$name] = 'Must be true or false.';
+					continue;
+				}
+				$input[$name] = $value ? 'true' : 'false';
+			}
+			elseif ($type === 'integer') {
+				if (!is_int($value) && !(is_string($value) && preg_match('/^\d{1,9}$/', $value))) {
+					$errors[$name] = 'Must be a whole number.';
+					continue;
+				}
+				$input[$name] = (string)$value;
+			}
+			else {
+				if (!is_string($value) && !is_int($value)) {
+					$errors[$name] = 'Must be a string.';
+					continue;
+				}
+				$value = trim((string)$value);
+				if (strlen($value) > 255 || preg_match('/[\x00-\x1f\x7f]/', $value)) {
+					$errors[$name] = 'Must be at most 255 characters with no control characters.';
+					continue;
+				}
+				$input[$name] = $value;
+			}
+		}
+		return $input;
+	}
+
+	/**
+	 * Stop with 422 when there are field errors.
+	 */
+	protected function stop_on_errors(array $errors): void {
+		if (!empty($errors)) {
+			throw new api_exception(422, 'validation_failed', 'One or more fields are invalid.', $errors);
+		}
+	}
+
+	/**
+	 * Delete through database::delete(), with temporary permissions for the
+	 * related tables, the same way the FusionPBX classes do.
+	 */
+	protected function delete_rows(array $array, array $temporary, string $app_name, string $app_uuid): void {
+		$permissions = permissions::new();
+		foreach ($temporary as $name) {
+			$permissions->add($name, 'temp');
+		}
+		$this->database->app_name = $app_name;
+		$this->database->app_uuid = $app_uuid;
+		$this->database->delete($array);
+		foreach ($temporary as $name) {
+			$permissions->delete($name, 'temp');
+		}
+	}
+
+	/**
+	 * Write the provisioning files for devices. Does nothing unless the
+	 * provision path setting is in use.
+	 */
+	protected function write_provision(array $device_uuids): void {
+		if (empty($this->settings->get('provision', 'path', '')) || !is_dir(dirname(__DIR__, 4) . '/app/provision')) {
+			return;
+		}
+		foreach (array_unique($device_uuids) as $device_uuid) {
+			$provision = new provision(['settings' => $this->settings, 'domain_uuid' => $this->domain_uuid, 'domain_name' => $this->domain_name, 'user_uuid' => $this->user_uuid]);
+			$provision->device_uuid = $device_uuid;
+			$provision->write();
+		}
 	}
 
 }
