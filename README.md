@@ -46,11 +46,12 @@ and usually `search`) and `GET /v1/<resource>/{uuid}`. Writes:
 | `domains` | Tenants | create, update, rename, delete (with confirmation) |
 | `users` | GUI logins and their groups | create, update, delete |
 | `extensions` | SIP accounts, each with a voicemail box; call forward, follow me and do not disturb | create, update, delete |
-| `voicemails` | Voicemail boxes | update |
+| `voicemails` | Voicemail boxes | create, update, delete |
 | `voicemail_messages` | Messages in a box, with audio download | mark saved/new, delete |
 | `voicemail_greetings` | A box's recorded greetings | upload, update, select, delete |
 | `devices` | Phones, with lines, keys and settings | create, update, delete |
 | `device_profiles` | Shared key and setting sets for phones | create, update, delete |
+| `device_templates` | The provisioning templates a device can use (list only) | none |
 | `gateways` | Trunks | create, update, delete |
 | `outbound_routes` | Which dialed numbers go to which trunk | create, limited update, delete |
 | `destinations` | Inbound, local and caller ID numbers | create, update, delete |

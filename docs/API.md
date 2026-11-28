@@ -20,6 +20,7 @@ Phones
 - [Voicemail greetings](#voicemail-greetings)
 - [Devices](#devices)
 - [Device profiles](#device-profiles)
+- [Device templates](#device-templates)
 
 Calls in and out
 
@@ -819,21 +820,25 @@ point at the extension are not removed.
 
 ## Voicemails
 
-Voicemail boxes are created and removed with their extension, so this
-resource only lists and updates them. Permission prefix: `voicemail_`; every
-action also needs `voicemail_domain`.
+A voicemail box is normally created and removed with its
+[extension](#extensions). A box can also be created here for a number that
+has no extension, such as a general mailbox, and deleted here on its own.
+Permission prefix: `voicemail_`; every action also needs `voicemail_domain`.
 
 | Method | Path | Permission |
 | --- | --- | --- |
 | `GET` | `/v1/voicemails` | `voicemail_view` |
 | `GET` | `/v1/voicemails/{uuid}` | `voicemail_view` |
+| `POST` | `/v1/voicemails` | `voicemail_add` |
 | `PUT`/`PATCH` | `/v1/voicemails/{uuid}` | `voicemail_edit` |
+| `DELETE` | `/v1/voicemails/{uuid}` | `voicemail_delete` |
 
 ### Fields
 
 | Field | Type | Permission | Notes |
 | --- | --- | --- | --- |
-| `voicemail_password` | string | | The PIN; digits only. Returned only to users with `voicemail_edit`. Generated on create. |
+| `voicemail_id` | string | | Create only, required: the box number. Digits only, 20 at most. Must not be the number of another box in the domain (`409 conflict`). Read-only afterwards. |
+| `voicemail_password` | string | | The PIN; digits only. Returned only to users with `voicemail_edit`, and always in the response to a create. Generated on create when not sent. |
 | `voicemail_mail_to` | string | | Email address for new messages |
 | `voicemail_file` | string | `voicemail_file` | `attach` (audio attached to the email), `link`, or empty (listen by phone only). Default from settings, normally `attach`. |
 | `voicemail_local_after_email` | boolean | `voicemail_local_after_email` | Keep the message on the server after emailing it |
@@ -842,8 +847,50 @@ action also needs `voicemail_domain`.
 | `voicemail_enabled` | boolean | | |
 | `voicemail_description` | string | | |
 
-Read-only: `voicemail_uuid`, `domain_uuid`, `voicemail_id` (the box number),
-`insert_date`, `update_date`.
+Read-only: `voicemail_uuid`, `domain_uuid`, `insert_date`, `update_date`.
+
+Voicemail options (the keys a caller can press) and forward destinations are
+not handled. The greeting is set through
+[Voicemail greetings](#voicemail-greetings).
+
+### Create
+
+```sh
+curl -X POST "https://pbx.example.com/app/api/v1/voicemails?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"voicemail_id": "500", "voicemail_mail_to": "info@example.com", "voicemail_description": "General mailbox"}'
+```
+
+`201` with the record, including the PIN:
+
+```json
+{
+  "data": {
+    "voicemail_uuid": "9b7e2a14-3c5d-4f80-a1e6-7d0c4b8f2e35",
+    "domain_uuid": "7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10",
+    "voicemail_id": "500",
+    "insert_date": "2026-11-28 15:12:07.318000+00",
+    "update_date": null,
+    "voicemail_password": "305718",
+    "voicemail_mail_to": "info@example.com",
+    "voicemail_file": "attach",
+    "voicemail_local_after_email": true,
+    "voicemail_transcription_enabled": false,
+    "voicemail_tutorial": true,
+    "voicemail_enabled": true,
+    "voicemail_description": "General mailbox"
+  }
+}
+```
+
+Fields that are not sent get the defaults a box created with an extension
+gets. The box's message directory is created. To send calls to the box, use
+`"transfer:*99500 XML store.pbx.example.com"` as the action of a destination,
+ring group timeout and so on.
+
+To add a box to an extension that was created with `"voicemail": false`,
+create one with the extension's number (its `number_alias` when it has one)
+as `voicemail_id`.
 
 ### Update
 
@@ -872,6 +919,18 @@ curl -X PATCH "https://pbx.example.com/app/api/v1/voicemails/5e0d7c1a-92b4-4f6e-
   }
 }
 ```
+
+### Delete
+
+```sh
+curl -X DELETE "https://pbx.example.com/app/api/v1/voicemails/9b7e2a14-3c5d-4f80-a1e6-7d0c4b8f2e35?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY"
+```
+
+`204`. Removes the box with its options, messages, greetings and their
+files. It cannot be undone. An extension with the same number is not changed
+and is left without a box, and anything that routes calls to the box (a
+destination, a ring group timeout) is not updated, as in the GUI.
 
 `search` on the list matches `voicemail_id`, `voicemail_mail_to` and
 `voicemail_description`.
@@ -1181,7 +1240,7 @@ permission in the last column (settings can hold passwords).
 | Field | Type | Permission | Notes |
 | --- | --- | --- | --- |
 | `device_address` | string | `device_address` | Required on create. The MAC address; `:` `-` `.` separators are accepted and it is stored as 12 lower-case hex digits. Unique across all domains. |
-| `device_template` | string | `device_template` | `<vendor>/<model>`, for example `yealink/t27g`. Must be a provisioning template installed on the server. |
+| `device_template` | string | `device_template` | `<vendor>/<model>`, for example `yealink/t27g`. Must be a provisioning template installed on the server; [Device templates](#device-templates) lists them. |
 | `device_vendor` | string | `device_vendor` | Default: the vendor part of the template |
 | `device_label` | string | `device_label` | Default: the first line's extension |
 | `device_model` | string | `device_model` | |
@@ -1562,6 +1621,58 @@ next time their configuration is generated.
 still used by a device (of any domain, for a global profile) is not deleted:
 the answer is `409` `conflict`. Set `device_profile_uuid` to `null` on those
 devices first.
+
+---
+
+## Device templates
+
+The provisioning templates installed on the server: the values a
+[device](#devices) accepts in `device_template`. Read only.
+
+| Method | Path | Permission |
+| --- | --- | --- |
+| `GET` | `/v1/device_templates` | `device_view` and `device_template` |
+
+A template has no UUID, so there is no `GET /v1/device_templates/{uuid}`.
+
+The list is the one the GUI offers on the device page: the models of every
+enabled vendor (Devices > Vendors). When the domain has its own template
+directory, its templates are listed instead of the server's.
+
+### Query parameters
+
+| Parameter | Result |
+| --- | --- |
+| `vendor` | Templates of this vendor only, for example `yealink` |
+| `search` | Templates whose `device_template` contains this text |
+| `limit`, `offset` | As on every list; `limit` is 50 by default and 500 at most |
+
+### Fields
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `device_template` | string | `<vendor>/<model>`; the value to send as a device's `device_template` |
+| `vendor` | string | |
+| `model` | string | |
+
+### List
+
+```sh
+curl "https://pbx.example.com/app/api/v1/device_templates?vendor=yealink&search=t4&limit=2&domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY"
+```
+
+```json
+{
+  "data": [
+    {"device_template": "yealink/t40g", "vendor": "yealink", "model": "t40g"},
+    {"device_template": "yealink/t40p", "vendor": "yealink", "model": "t40p"}
+  ],
+  "meta": {"total": 17, "limit": 2, "offset": 0}
+}
+```
+
+Sorted by vendor, then model.
 
 ---
 

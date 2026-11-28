@@ -3,11 +3,17 @@
 /**
  * /v1/voicemails
  *
- * A voicemail box is created and deleted with its extension (api_extensions),
- * so this resource only lists and updates boxes.
+ * A voicemail box is normally created and deleted with its extension
+ * (api_extensions). A box can also be created here for a number that has no
+ * extension, such as a general mailbox, and deleted here on its own.
  *
- * Follows app/voicemails/voicemail_edit.php and the voicemail part of
- * app/extensions/extension_edit.php.
+ *   POST /v1/voicemails
+ *   {"voicemail_id": "500", "voicemail_mail_to": "info@example.com"}
+ *
+ * Follows app/voicemails/voicemail_edit.php, voicemail::voicemail_delete()
+ * and the voicemail part of app/extensions/extension_edit.php. Voicemail
+ * options, forward destinations and the greeting are not handled here (the
+ * greeting is set through api_voicemail_greetings).
  */
 class api_voicemails extends api_resource {
 
@@ -65,6 +71,39 @@ class api_voicemails extends api_resource {
 	}
 
 	/**
+	 * POST /v1/voicemails
+	 * "voicemail_id" is the number of the box. The PIN is generated when
+	 * "voicemail_password" is not sent, and is always in the response.
+	 */
+	public function create(): void {
+		$this->require_access('voicemail_add');
+		$body = $this->request->body;
+		$voicemail_id = $body['voicemail_id'] ?? null;
+		unset($body['voicemail_id']);
+		$this->input($body);
+
+		if (is_int($voicemail_id)) {
+			$voicemail_id = (string)$voicemail_id;
+		}
+		if (!is_string($voicemail_id) || !ctype_digit($voicemail_id) || strlen($voicemail_id) > 20) {
+			$this->stop_on_errors(['voicemail_id' => 'Required. Digits only, 20 at most.']);
+		}
+		$sql = "select count(*) from v_voicemails where domain_uuid = :domain_uuid and voicemail_id = :voicemail_id ";
+		if ((int)$this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'voicemail_id' => $voicemail_id], 'column') !== 0) {
+			throw new api_exception(409, 'conflict', "Voicemail box '$voicemail_id' already exists.");
+		}
+
+		$record = $this->record($voicemail_id, $body, '');
+		$this->save(['voicemails' => [$record]], self::app_name, self::app_uuid);
+		$this->make_directory($voicemail_id);
+
+		//a new box always returns its PIN
+		$row = $this->find($record['voicemail_uuid']);
+		$row['voicemail_password'] = $record['voicemail_password'];
+		api_response::data($row, 201);
+	}
+
+	/**
 	 * PUT or PATCH /v1/voicemails/<uuid>
 	 * Only the fields that are sent are changed.
 	 */
@@ -88,13 +127,30 @@ class api_voicemails extends api_resource {
 	}
 
 	/**
-	 * Build the record for the voicemail box of a new extension, with the
+	 * DELETE /v1/voicemails/<uuid>
+	 * Removes the box with its options, messages, greetings and files. An
+	 * extension with the same number is not changed.
+	 */
+	public function delete(string $id): void {
+		$this->require_access('voicemail_delete');
+		$row = $this->find($id);
+		$this->remove_boxes([$id => (string)$row['voicemail_id']]);
+
+		$sql = "select count(*) from v_voicemails where voicemail_uuid = :voicemail_uuid ";
+		if ((int)$this->database->select($sql, ['voicemail_uuid' => $id], 'column') !== 0) {
+			throw new api_exception(500, 'delete_failed', 'The voicemail box could not be deleted.');
+		}
+		api_response::send(204);
+	}
+
+	/**
+	 * Build the record for a new voicemail box, with the
 	 * defaults the GUI uses. If a box with the number already exists in the
 	 * domain it is reused.
 	 *
 	 * @param string $voicemail_id The extension number or alias
 	 * @param array  $body         Optional fields from the request
-	 * @param string $description  The extension's description
+	 * @param string $description  The description when the request has none
 	 */
 	public function record(string $voicemail_id, array $body, string $description): array {
 		$input = $this->input($body);
@@ -143,25 +199,40 @@ class api_voicemails extends api_resource {
 	 * @param array $voicemail_ids Numeric voicemail ids
 	 */
 	public function remove(array $voicemail_ids): void {
-		$array = [];
-		$x = 0;
+		$boxes = [];
 		foreach (array_unique($voicemail_ids) as $voicemail_id) {
 			if (!is_numeric($voicemail_id)) {
 				continue;
 			}
 			$sql = "select voicemail_uuid from v_voicemails where domain_uuid = :domain_uuid and voicemail_id = :voicemail_id ";
 			$voicemail_uuid = $this->database->select($sql, ['domain_uuid' => $this->domain_uuid, 'voicemail_id' => (string)$voicemail_id], 'column');
-			if (!is_uuid($voicemail_uuid)) {
-				continue;
+			if (is_uuid($voicemail_uuid)) {
+				$boxes[$voicemail_uuid] = (string)$voicemail_id;
 			}
+		}
+		$this->remove_boxes($boxes);
+	}
 
-			//remove the message and greeting files
-			$directory = $this->directory((string)$voicemail_id);
-			if (is_dir($directory)) {
-				foreach (glob($directory . '/*.*') ?: [] as $file) {
-					@unlink($file);
+	/**
+	 * Delete boxes of the current domain.
+	 *
+	 * @param array $boxes voicemail_uuid => voicemail_id
+	 */
+	private function remove_boxes(array $boxes): void {
+		$array = [];
+		$x = 0;
+		foreach ($boxes as $voicemail_uuid => $voicemail_id) {
+			//remove the message and greeting files; a number that is not numeric has no directory
+			if (is_numeric($voicemail_id)) {
+				$directory = $this->directory($voicemail_id);
+				if (is_dir($directory)) {
+					foreach (glob($directory . '/*.*') ?: [] as $file) {
+						@unlink($file);
+					}
+					@rmdir($directory);
 				}
-				@rmdir($directory);
+				$array['voicemail_greetings'][$x]['voicemail_id'] = $voicemail_id;
+				$array['voicemail_greetings'][$x]['domain_uuid'] = $this->domain_uuid;
 			}
 
 			//build the delete array
@@ -169,8 +240,6 @@ class api_voicemails extends api_resource {
 				$array[$table][$x]['voicemail_uuid'] = $voicemail_uuid;
 				$array[$table][$x]['domain_uuid'] = $this->domain_uuid;
 			}
-			$array['voicemail_greetings'][$x]['voicemail_id'] = (string)$voicemail_id;
-			$array['voicemail_greetings'][$x]['domain_uuid'] = $this->domain_uuid;
 			$x++;
 			$array['voicemail_destinations'][$x]['voicemail_uuid_copy'] = $voicemail_uuid;
 			$array['voicemail_destinations'][$x]['domain_uuid'] = $this->domain_uuid;

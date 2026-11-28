@@ -30,6 +30,7 @@ class api_router {
 		'voicemail_greetings' => 'api_voicemail_greetings',
 		'devices' => 'api_devices',
 		'device_profiles' => 'api_device_profiles',
+		'device_templates' => 'api_device_templates',
 		'gateways' => 'api_gateways',
 		'outbound_routes' => 'api_outbound_routes',
 		'bridges' => 'api_bridges',
