@@ -47,7 +47,7 @@ and usually `search`) and `GET /v1/<resource>/{uuid}`. Writes:
 | `users` | GUI logins and their groups | create, update, delete |
 | `extensions` | SIP accounts, each with a voicemail box; call forward, follow me and do not disturb | create, update, delete |
 | `voicemails` | Voicemail boxes | create, update, delete |
-| `voicemail_messages` | Messages in a box, with audio download | mark saved/new, delete |
+| `voicemail_messages` | Messages in a box, with audio download | mark saved/new, set transcription, delete |
 | `voicemail_greetings` | A box's recorded greetings | upload, update, select, delete |
 | `devices` | Phones, with lines, keys and settings | create, update, delete |
 | `device_profiles` | Shared key and setting sets for phones | create, update, delete |

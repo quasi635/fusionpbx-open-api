@@ -4,7 +4,7 @@
  * /v1/voicemail_messages
  *
  * The messages left in voicemail boxes: list, fetch, download the audio, mark
- * as saved or new, and delete.
+ * as saved or new, set the transcription text, and delete.
  *
  * Follows app/voicemails/voicemail_messages.php, voicemail_message_toggle.php
  * and the message methods of the voicemail class (messages(),
@@ -15,8 +15,10 @@
  * of the extensions assigned to the user, and any box of the domain for a
  * user with the voicemail_delete permission.
  *
- * Left out: resending the email of a message, transcribing a message,
- * downloading the recorded intro of a message, and creating messages.
+ * Left out: resending the email of a message, running the server's own
+ * transcription of a message (a client can store text it produced itself in
+ * message_transcription), downloading the recorded intro of a message, and
+ * creating messages.
  */
 class api_voicemail_messages extends api_resource {
 
@@ -28,12 +30,19 @@ class api_voicemail_messages extends api_resource {
 	 */
 	const fields = [
 		'message_status' => ['string', null],
+		//checked in update(), not by convert(): it is longer than a normal string and may have line breaks
+		'message_transcription' => ['string', 'voicemail_message_transcribe'],
 	];
+
+	/**
+	 * The most characters a transcription may have
+	 */
+	const transcription_limit = 20000;
 
 	const read_only = [
 		'voicemail_message_uuid', 'domain_uuid', 'voicemail_uuid', 'voicemail_id', 'created_epoch', 'created_date',
 		'read_epoch', 'caller_id_name', 'caller_id_number', 'message_length', 'message_priority',
-		'message_transcription', 'file_exists', 'file_type', 'file_size', 'file_storage',
+		'file_exists', 'file_type', 'file_size', 'file_storage',
 	];
 
 	/**
@@ -201,7 +210,7 @@ class api_voicemail_messages extends api_resource {
 
 		//mark the message as saved when asked to, as voicemail::message_saved()
 		if ($mark_saved === 'true' && $row['message_status'] !== 'saved') {
-			$this->set_status($row, 'saved');
+			$this->set_fields($row, 'saved', null);
 		}
 
 		if ($path !== null) {
@@ -213,22 +222,49 @@ class api_voicemail_messages extends api_resource {
 	/**
 	 * PUT or PATCH /v1/voicemail_messages/<uuid>
 	 * {"message_status": "saved"} or {"message_status": "new"}
+	 * {"message_transcription": "Hi, this is Jane ..."}; null or "" clears it
 	 */
 	public function update(string $id): void {
 		$this->require_permission('voicemail_message_view');
 		$row = $this->find($id);
-
+		$body = $this->request->body;
 		$errors = [];
-		$input = $this->convert($this->request->body, self::fields, self::read_only, $errors);
+
+		//the transcription is text made elsewhere (the server's own transcription is not run)
+		$transcription = null;
+		if (array_key_exists('message_transcription', $body)) {
+			if (!permission_exists('voicemail_message_transcribe')) {
+				throw new api_exception(403, 'forbidden', "Setting 'message_transcription' requires the 'voicemail_message_transcribe' permission.");
+			}
+			$value = $body['message_transcription'];
+			unset($body['message_transcription']);
+			if ($value === null) {
+				$transcription = '';
+			}
+			elseif (!is_string($value)) {
+				$errors['message_transcription'] = 'Must be a string.';
+			}
+			else {
+				$value = trim(str_replace(["\r\n", "\r"], "\n", $value));
+				if (!mb_check_encoding($value, 'UTF-8') || mb_strlen($value, 'UTF-8') > self::transcription_limit || preg_match('/[\x00-\x08\x0b-\x1f\x7f]/', $value)) {
+					$errors['message_transcription'] = 'Must be at most ' . self::transcription_limit . ' characters with no control characters other than line breaks and tabs.';
+				}
+				else {
+					$transcription = $value;
+				}
+			}
+		}
+
+		$input = $this->convert($body, self::fields, self::read_only, $errors);
 		if (isset($input['message_status']) && !in_array($input['message_status'], ['saved', 'new'], true)) {
 			$errors['message_status'] = "Must be 'saved' or 'new'.";
 		}
 		$this->stop_on_errors($errors);
-		if (!isset($input['message_status'])) {
+		if (!isset($input['message_status']) && $transcription === null) {
 			throw new api_exception(422, 'validation_failed', 'No fields to update.');
 		}
 
-		$this->set_status($row, $input['message_status']);
+		$this->set_fields($row, $input['message_status'] ?? null, $transcription);
 		api_response::data($this->output($this->find($id)));
 	}
 
@@ -405,15 +441,23 @@ class api_voicemail_messages extends api_resource {
 	}
 
 	/**
-	 * Set the status of a message and update the message waiting indicator,
-	 * as voicemail::message_saved() and message_toggle().
+	 * Set the status of a message, as voicemail::message_saved() and
+	 * message_toggle(), its transcription, as voicemail::message_transcribe(),
+	 * or both in one save. The message waiting indicator is updated when the
+	 * status was set.
 	 *
-	 * @param array  $row    The message, from find()
-	 * @param string $status saved or new
+	 * @param array       $row           The message, from find()
+	 * @param string|null $status        saved or new; null leaves it alone
+	 * @param string|null $transcription The text, '' to clear it; null leaves it alone
 	 */
-	private function set_status(array $row, string $status): void {
+	private function set_fields(array $row, ?string $status, ?string $transcription): void {
 		$array['voicemail_messages'][0]['voicemail_message_uuid'] = $row['voicemail_message_uuid'];
-		$array['voicemail_messages'][0]['message_status'] = $status === 'saved' ? 'saved' : '';
+		if ($status !== null) {
+			$array['voicemail_messages'][0]['message_status'] = $status === 'saved' ? 'saved' : '';
+		}
+		if ($transcription !== null) {
+			$array['voicemail_messages'][0]['message_transcription'] = $transcription;
+		}
 
 		//there is no voicemail_message_edit permission; the GUI grants it for the save
 		$permissions = permissions::new();
@@ -425,7 +469,9 @@ class api_voicemail_messages extends api_resource {
 			$permissions->delete('voicemail_message_edit', 'temp');
 		}
 
-		$this->message_waiting($row['voicemail_uuid'], (string)$row['voicemail_id']);
+		if ($status !== null) {
+			$this->message_waiting($row['voicemail_uuid'], (string)$row['voicemail_id']);
+		}
 	}
 
 	private function from(): string {

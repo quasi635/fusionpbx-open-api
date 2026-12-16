@@ -968,7 +968,8 @@ destination, a ring group timeout) is not updated, as in the GUI.
 ## Voicemail messages
 
 The messages left in voicemail boxes: list, fetch, download the audio, mark
-as saved or new, and delete. Messages are created by callers, not by the API.
+as saved or new, set the transcription text, and delete. Messages are created
+by callers, not by the API.
 Permission prefix: `voicemail_message_`.
 
 | Method | Path | Permission |
@@ -976,7 +977,7 @@ Permission prefix: `voicemail_message_`.
 | `GET` | `/v1/voicemail_messages` | `voicemail_message_view` |
 | `GET` | `/v1/voicemail_messages/{uuid}` | `voicemail_message_view` |
 | `GET` | `/v1/voicemail_messages/{uuid}/file` | `voicemail_message_view` |
-| `PUT`/`PATCH` | `/v1/voicemail_messages/{uuid}` | `voicemail_message_view` |
+| `PUT`/`PATCH` | `/v1/voicemail_messages/{uuid}` | `voicemail_message_view` (and `voicemail_message_transcribe` to set `message_transcription`) |
 | `DELETE` | `/v1/voicemail_messages/{uuid}` | `voicemail_message_delete` |
 
 `{uuid}` is the `voicemail_message_uuid`.
@@ -1012,7 +1013,8 @@ All are optional. `search` is not supported, and an unknown parameter gives
 
 | Field | Type | Permission | Notes |
 | --- | --- | --- | --- |
-| `message_status` | string | | `new` or `saved`. The only writable field. A message removed from the phone menu while the deletion queue is in use reads `deleted`; that value cannot be set. |
+| `message_status` | string | | `new` or `saved`. A message removed from the phone menu while the deletion queue is in use reads `deleted`; that value cannot be set. |
+| `message_transcription` | string or `null` | `voicemail_message_transcribe` | The transcription text; `null` when the message has none. Set it to store a transcript made outside the PBX: 20000 characters at most, line breaks and tabs allowed, no other control characters. `null` or `""` clears it. |
 
 Read-only:
 
@@ -1028,7 +1030,6 @@ Read-only:
 | `caller_id_name`, `caller_id_number` | string | |
 | `message_length` | integer | Seconds |
 | `message_priority` | string or `null` | |
-| `message_transcription` | string or `null` | The transcription text, if the message was transcribed |
 | `file_exists` | boolean | Whether the audio can be downloaded |
 | `file_type` | string or `null` | `wav` or `mp3` (`ogg` is also possible for audio held in the database) |
 | `file_size` | integer or `null` | Bytes; `null` when the audio is in the database |
@@ -1098,13 +1099,27 @@ curl -X PATCH "https://pbx.example.com/app/api/v1/voicemail_messages/0c4f6a52-7b
 again. The response is the message. The message waiting indicator of the
 box's phones is updated afterwards.
 
+To store a transcript made by the client:
+
+```sh
+curl -X PATCH "https://pbx.example.com/app/api/v1/voicemail_messages/0c4f6a52-7b1e-4c0d-9d55-3a8e2b7f6c11?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"message_transcription": "Hi, this is Jane. Please call me back about my order."}'
+```
+
+The text is stored as sent and returned in `message_transcription` on every
+later read. It does not change the message's status or the message waiting
+indicator, and no notification email is sent. Both fields can be sent in one
+request. Only superadmin has `voicemail_message_transcribe` by default.
+
 ### Delete
 
 Removes the message, its audio file and any recorded intro, then updates the
 message waiting indicator. `204`, no body.
 
-Not available through the API: resending the notification email,
-transcribing a message, and downloading a message's recorded intro.
+Not available through the API: resending the notification email, running
+the server's own transcription of a message, and downloading a message's
+recorded intro.
 
 ---
 
