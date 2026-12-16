@@ -300,6 +300,7 @@ A domain is a tenant. Permission prefix: `domain_`. A user without
 | `domain_name` | string | required | renames the domain | A host name, stored in lower case. Must be unique. |
 | `domain_description` | string | optional | yes | |
 | `domain_enabled` | boolean | default `true` | yes | |
+| `time_zone` | string | optional | yes | A time zone name such as `"America/New_York"`. `null` for none: the server's default time zone is used. See [Time zone](#time-zone). |
 | `domain_uuid`, `insert_date`, `update_date` | | | | Read-only |
 
 ### Create
@@ -310,7 +311,7 @@ creates its recordings and voicemail directories.
 ```sh
 curl -X POST https://pbx.example.com/app/api/v1/domains \
   -H "Authorization: Bearer $KEY" \
-  -d '{"domain_name": "store.pbx.example.com", "domain_description": "Example Store"}'
+  -d '{"domain_name": "store.pbx.example.com", "domain_description": "Example Store", "time_zone": "America/New_York"}'
 ```
 
 `201`
@@ -322,6 +323,7 @@ curl -X POST https://pbx.example.com/app/api/v1/domains \
     "domain_name": "store.pbx.example.com",
     "domain_enabled": true,
     "domain_description": "Example Store",
+    "time_zone": "America/New_York",
     "insert_date": "2026-11-27 20:01:11.120000+00",
     "update_date": null
   }
@@ -339,6 +341,31 @@ curl -X PATCH https://pbx.example.com/app/api/v1/domains/7b1c1f0e-6f0a-4d3e-9a51
   -H "Authorization: Bearer $KEY" \
   -d '{"domain_enabled": false}'
 ```
+
+### Time zone
+
+`time_zone` is the domain's time zone: the one its call records, voicemail
+and other dates are shown in, and the one its calls use for time-based
+routing unless a time condition names its own.
+
+```sh
+curl -X PATCH https://pbx.example.com/app/api/v1/domains/7b1c1f0e-6f0a-4d3e-9a51-0c2c8d2f4a10 \
+  -H "Authorization: Bearer $KEY" \
+  -d '{"time_zone": "America/Chicago"}'
+```
+
+- The value must be a name from the tz database, such as `America/Chicago`
+  or `UTC`; anything else is a `422`.
+- `null` removes the domain's own time zone, and the server's default
+  (Default Settings > Domain > Time Zone) applies again. A domain that
+  reads `null` is using that default.
+- It is stored as the domain setting Domain > Time Zone, the same one the
+  GUI edits, so it needs a domain setting permission as well as
+  `domain_add` or `domain_edit`: `domain_setting_add` to set it the first
+  time, `domain_setting_edit` to change it and `domain_setting_delete` to
+  remove it. Without it the request is a `403` and nothing is changed.
+- It does not change the clock on phones; that is a provisioning setting
+  (see [Devices](#devices)).
 
 ### Rename
 

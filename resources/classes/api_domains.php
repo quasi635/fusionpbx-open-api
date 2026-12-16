@@ -9,13 +9,27 @@
  *
  * Renaming and deleting change or remove everything a tenant has, so both
  * are guarded: see update() and delete().
+ *
+ * time_zone is not a column of v_domains: it is the domain setting
+ * domain > time_zone, saved as core/domain_settings/domain_setting_edit.php
+ * saves it, which also sets the timezone variable for the domain's calls.
  */
 class api_domains extends api_resource {
 
 	const app_name = 'domains';
 	const app_uuid = '8b91605b-f6d2-42e6-a56d-5d1ded01bb44';
 
-	const columns = 'domain_uuid, domain_name, domain_enabled, domain_description, insert_date, update_date';
+	const columns = 'domain_uuid, domain_name, domain_enabled, domain_description, '
+		. "(select domain_setting_value from v_domain_settings s where s.domain_uuid = v_domains.domain_uuid "
+		. "and domain_setting_category = 'domain' and domain_setting_subcategory = 'time_zone' "
+		. "and domain_setting_enabled = true and domain_setting_value <> '' "
+		. "order by domain_setting_order, domain_setting_uuid limit 1) as time_zone, "
+		. 'insert_date, update_date';
+
+	//the domain setting that holds the time zone, and the dialplan that sets the timezone variable
+	const setting_app_name = 'domain_settings';
+	const setting_app_uuid = 'b31e723a-bf70-670c-a49b-470d2a232f71';
+	const variables_app_uuid = '9f356fe7-8cf8-4c14-8fe2-6daf89304458';
 
 	/**
 	 * GET /v1/domains?limit=50&offset=0&search=
@@ -58,11 +72,17 @@ class api_domains extends api_resource {
 
 	/**
 	 * POST /v1/domains
-	 * {"domain_name": "store.pbx.example.com", "domain_description": "Store", "domain_enabled": true}
+	 * {"domain_name": "store.pbx.example.com", "domain_description": "Store", "domain_enabled": true,
+	 *  "time_zone": "America/New_York"}
 	 */
 	public function create(): void {
 		$this->require_permission('domain_add');
 		$input = $this->input();
+		$time_zone = $input['time_zone'] ?? '';
+		unset($input['time_zone']);
+		if ($time_zone !== '') {
+			$this->require_permission('domain_setting_add');
+		}
 
 		//the name is required and must be unique
 		if (empty($input['domain_name'])) {
@@ -107,6 +127,11 @@ class api_domains extends api_resource {
 			}
 		}
 
+		//set the time zone
+		if ($time_zone !== '') {
+			$this->set_time_zone($domain_uuid, $domain_name, $time_zone, []);
+		}
+
 		//clear the cache
 		$cache = new cache;
 		$cache->flush();
@@ -116,8 +141,8 @@ class api_domains extends api_resource {
 
 	/**
 	 * PUT or PATCH /v1/domains/<uuid>
-	 * Changes domain_description and domain_enabled, and renames the domain
-	 * when domain_name is different.
+	 * Changes domain_description, domain_enabled and time_zone, and renames
+	 * the domain when domain_name is different.
 	 */
 	public function update(string $id): void {
 		$this->require_permission('domain_edit');
@@ -133,11 +158,33 @@ class api_domains extends api_resource {
 			$this->check_rename($id, $before['domain_name'], $input['domain_name']);
 		}
 
-		$record = $input;
-		$record['domain_uuid'] = $id;
-		$this->save(['domains' => [$record]], self::app_name, self::app_uuid);
+		//the time zone is a domain setting, with its own permissions
+		$time_zone = null;
+		$settings = [];
+		if (array_key_exists('time_zone', $input)) {
+			$time_zone = $input['time_zone'];
+			unset($input['time_zone']);
+			$settings = $this->time_zone_settings($id);
+			if ($time_zone === '') {
+				if (!empty($settings)) {
+					$this->require_permission('domain_setting_delete');
+				}
+			}
+			else {
+				$this->require_permission(empty($settings) ? 'domain_setting_add' : 'domain_setting_edit');
+			}
+		}
+
+		if (!empty($input)) {
+			$record = $input;
+			$record['domain_uuid'] = $id;
+			$this->save(['domains' => [$record]], self::app_name, self::app_uuid);
+		}
 		if (isset($input['domain_name'])) {
 			$this->rename($id, $before['domain_name'], $input['domain_name']);
+		}
+		if ($time_zone !== null) {
+			$this->set_time_zone($id, $input['domain_name'] ?? $before['domain_name'], $time_zone, $settings);
 		}
 
 		$cache = new cache;
@@ -212,6 +259,129 @@ class api_domains extends api_resource {
 		}
 
 		api_response::send(204);
+	}
+
+	/**
+	 * The domain's time zone settings, enabled or not.
+	 */
+	private function time_zone_settings(string $domain_uuid): array {
+		$sql = "select domain_setting_uuid from v_domain_settings where domain_uuid = :domain_uuid ";
+		$sql .= "and domain_setting_category = 'domain' and domain_setting_subcategory = 'time_zone' ";
+		$rows = $this->database->select($sql, ['domain_uuid' => $domain_uuid], 'all');
+		return is_array($rows) ? array_column($rows, 'domain_setting_uuid') : [];
+	}
+
+	/**
+	 * Save or remove the domain's time zone, as
+	 * core/domain_settings/domain_setting_edit.php does: the domain setting
+	 * domain > time_zone, and the timezone variable that the domain-variables
+	 * dialplan sets on each call. The caller checks the domain_setting_
+	 * permissions first.
+	 *
+	 * @param string $time_zone A time zone name, or '' to go back to the default
+	 * @param array  $settings  The uuids from time_zone_settings()
+	 */
+	private function set_time_zone(string $domain_uuid, string $domain_name, string $time_zone, array $settings): void {
+		//the domain setting
+		if ($time_zone === '') {
+			if (!empty($settings)) {
+				$rows = [];
+				foreach ($settings as $uuid) {
+					$rows[] = ['domain_setting_uuid' => $uuid];
+				}
+				$this->delete_rows(['domain_settings' => $rows], [], self::setting_app_name, self::setting_app_uuid);
+			}
+		}
+		else {
+			$rows = [];
+			foreach ($settings ?: [uuid()] as $uuid) {
+				$row = [
+					'domain_setting_uuid' => $uuid,
+					'domain_uuid' => $domain_uuid,
+					'domain_setting_category' => 'domain',
+					'domain_setting_subcategory' => 'time_zone',
+					'domain_setting_name' => 'name',
+					'domain_setting_value' => $time_zone,
+					'domain_setting_enabled' => 'true',
+				];
+				if (empty($settings)) {
+					$row['domain_setting_order'] = '0';
+				}
+				$rows[] = $row;
+			}
+			$this->save(['domain_settings' => $rows], self::setting_app_name, self::setting_app_uuid);
+		}
+
+		//the timezone variable in the domain-variables dialplan
+		$dialplan_uuid = null;
+		if ($this->database->table_exists('v_dialplans') && class_exists('dialplan')) {
+			$sql = "select dialplan_uuid from v_dialplans where domain_uuid = :domain_uuid and app_uuid = :app_uuid ";
+			$dialplan_uuid = $this->database->select($sql, ['domain_uuid' => $domain_uuid, 'app_uuid' => self::variables_app_uuid], 'column');
+		}
+		if (is_uuid($dialplan_uuid)) {
+			$sql = "select dialplan_detail_uuid from v_dialplan_details where domain_uuid = :domain_uuid and dialplan_uuid = :dialplan_uuid ";
+			$sql .= "and dialplan_detail_tag = 'action' and dialplan_detail_type = 'set' and dialplan_detail_data like 'timezone=%' ";
+			$details = $this->database->select($sql, ['domain_uuid' => $domain_uuid, 'dialplan_uuid' => $dialplan_uuid], 'all');
+			$details = is_array($details) ? array_column($details, 'dialplan_detail_uuid') : [];
+
+			$dialplan_app_uuid = '742714e5-8cdf-32fd-462c-cbe7e3d655db';
+			if ($time_zone === '') {
+				//without the variable the switch's own time zone is used
+				if (!empty($details)) {
+					$rows = [];
+					foreach ($details as $uuid) {
+						$rows[] = ['dialplan_detail_uuid' => $uuid];
+					}
+					$this->delete_rows(['dialplan_details' => $rows], ['dialplan_detail_delete'], 'dialplans', $dialplan_app_uuid);
+				}
+			}
+			else {
+				$rows = [];
+				foreach ($details as $uuid) {
+					$rows[] = ['dialplan_detail_uuid' => $uuid, 'dialplan_detail_data' => 'timezone=' . $time_zone];
+				}
+				if (empty($details)) {
+					$rows[] = [
+						'dialplan_detail_uuid' => uuid(),
+						'domain_uuid' => $domain_uuid,
+						'dialplan_uuid' => $dialplan_uuid,
+						'dialplan_detail_tag' => 'action',
+						'dialplan_detail_type' => 'set',
+						'dialplan_detail_data' => 'timezone=' . $time_zone,
+						'dialplan_detail_inline' => 'true',
+						'dialplan_detail_group' => '0',
+						'dialplan_detail_order' => '20',
+						'dialplan_detail_enabled' => 'true',
+					];
+				}
+				$permissions = permissions::new();
+				$temporary = ['dialplan_detail_add', 'dialplan_detail_edit'];
+				foreach ($temporary as $permission) {
+					$permissions->add($permission, 'temp');
+				}
+				try {
+					$this->save(['dialplan_details' => $rows], 'dialplans', $dialplan_app_uuid);
+				}
+				finally {
+					foreach ($temporary as $permission) {
+						$permissions->delete($permission, 'temp');
+					}
+				}
+			}
+
+			//update the dialplan xml
+			$dialplan = new dialplan;
+			$dialplan->source = 'details';
+			$dialplan->destination = 'database';
+			$dialplan->uuid = $dialplan_uuid;
+			$dialplan->xml();
+
+			$cache = new cache;
+			$cache->delete('dialplan:' . $domain_name);
+		}
+
+		//settings are cached
+		settings::clear_cache();
 	}
 
 	/**
@@ -428,6 +598,18 @@ class api_domains extends api_resource {
 						break;
 					}
 					$input[$name] = $value ? 'true' : 'false';
+					break;
+				case 'time_zone':
+					//null or "" removes the domain's own time zone
+					if ($value === null || $value === '') {
+						$input[$name] = '';
+						break;
+					}
+					if (!is_string($value) || !in_array($value, DateTimeZone::listIdentifiers(), true)) {
+						$errors[$name] = 'Must be a time zone name such as "America/New_York", or null.';
+						break;
+					}
+					$input[$name] = $value;
 					break;
 				case 'domain_uuid':
 				case 'insert_date':

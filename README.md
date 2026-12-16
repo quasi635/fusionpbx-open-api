@@ -94,7 +94,8 @@ every later call (`K` is the `Authorization: Bearer <api key>` header).
 API=https://pbx.example.com/app/api/v1
 
 # 1. domain (also imports the default dialplans)
-curl -X POST $API/domains -H "$K" -d '{"domain_name": "store.pbx.example.com", "domain_description": "Store"}'
+curl -X POST $API/domains -H "$K" -d '{"domain_name": "store.pbx.example.com", "domain_description": "Store",
+  "time_zone": "America/New_York"}'
 Q="?domain_uuid=<domain_uuid from the response>"
 
 # 2. extensions; each gets a voicemail box, the response has both passwords
