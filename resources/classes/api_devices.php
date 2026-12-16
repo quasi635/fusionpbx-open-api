@@ -25,6 +25,10 @@
  * alternate device, device_key_protected, device_setting_category and
  * device_setting_name (the edit page does not set those three either).
  * Device profiles themselves are in api_device_profiles.
+ *
+ *   POST /v1/devices/<uuid>/notify   {"action": "check_sync"}
+ *
+ * tells the phone to fetch its configuration again; "reboot" restarts it.
  */
 class api_devices extends api_resource {
 
@@ -100,6 +104,15 @@ class api_devices extends api_resource {
 	 */
 	const key_categories = ['line', 'memory', 'programmable', 'expansion', 'expansion-1', 'expansion-2', 'expansion-3', 'expansion-4', 'expansion-5', 'expansion-6'];
 	const key_categories_polycom = ['line', 'programmable'];
+
+	/**
+	 * The actions of POST /v1/devices/<uuid>/notify, the vendors that
+	 * app/switch/resources/scripts/app/event_notify has an event for, and
+	 * the seconds between two reboots of one device.
+	 */
+	const notify_actions = ['check_sync', 'reboot'];
+	const notify_vendors = ['aastra', 'algo', 'cisco', 'cisco-spa', 'digium', 'fanvil', 'grandstream', 'htek', 'sangoma', 'linksys', 'panasonic', 'polycom', 'poly', 'snom', 'yealink', 'avaya', 'bittel'];
+	const reboot_interval = 60;
 
 	private $key_vendors = null;
 
@@ -290,6 +303,206 @@ class api_devices extends api_resource {
 			throw new api_exception(500, 'delete_failed', 'The device could not be deleted.');
 		}
 		api_response::send(204);
+	}
+
+	/**
+	 * POST /v1/devices/<uuid>/notify   {"action": "check_sync"} or {"action": "reboot"}
+	 *
+	 * Tell the phone to fetch its configuration again, or to restart. Does for
+	 * one device what the Provision and Reboot buttons of the Registrations
+	 * page do: a SIP NOTIFY to each registration of the device's lines.
+	 * Nothing is saved; device_provisioned_date changes when the phone has
+	 * fetched its configuration.
+	 */
+	public function member_post(string $id, string $name): void {
+		if ($name !== 'notify') {
+			parent::member_post($id, $name);
+		}
+		$this->require_access('device_edit');
+		$device = $this->find($id);
+
+		//the action
+		$errors = [];
+		$action = $this->request->body['action'] ?? null;
+		if (!in_array($action, self::notify_actions, true)) {
+			$errors['action'] = "Must be one of: " . implode(', ', self::notify_actions) . '.';
+		}
+		foreach (array_keys($this->request->body) as $field) {
+			if ($field !== 'action') {
+				$errors[$field] = 'Unknown field.';
+			}
+		}
+		$this->stop_on_errors($errors);
+
+		//the SIP user of each enabled line
+		$lines = [];
+		foreach ($device['lines'] as $line) {
+			if ($line['enabled'] === false || $line['enabled'] === 'false') {
+				continue;
+			}
+			$user = strtolower((string)$line['user_id']);
+			$host = strtolower((string)($line['server_address'] ?: $this->domain_name));
+			$lines[] = ['line_number' => (int)$line['line_number'], 'user' => $user, 'host' => $host];
+		}
+		if (empty($lines)) {
+			throw new api_exception(409, 'no_lines', 'The device has no enabled line.');
+		}
+
+		//a reboot may be sent once a minute; the lock is held until the reboot is sent
+		$limit = $action === 'reboot' ? $this->reboot_limit($id) : null;
+
+		//find the registrations of each line
+		$event_socket = event_socket::create();
+		if (!$event_socket->is_connected()) {
+			throw new api_exception(502, 'switch_unavailable', 'The event socket is not connected.');
+		}
+		$registrations = $this->registrations();
+		$address = (string)$device['device_address'];
+		$notified = [];
+		$not_registered = [];
+		$targets = [];
+		foreach ($lines as $line) {
+			$found = [];
+			foreach ($registrations as $registration) {
+				if ($registration['user'] === $line['user'] && in_array($registration['host'], [$line['host'], strtolower($this->domain_name)], true)) {
+					$found[] = $registration;
+				}
+			}
+
+			//when other phones share the extension, keep the registrations that name this phone's MAC address
+			$own = array_filter($found, function ($registration) use ($address) {
+				return strlen($address) === 12 && strpos(strtolower(preg_replace('/[^0-9A-Fa-f]/', '', $registration['contact'] . ' ' . $registration['agent'])), $address) !== false;
+			});
+			if (!empty($own)) {
+				$found = $own;
+			}
+
+			if (empty($found)) {
+				$not_registered[] = $line['line_number'];
+				continue;
+			}
+			foreach ($found as $registration) {
+				$sip_user = $registration['user'] . '@' . $registration['host'];
+				$notified[] = [
+					'line_number' => $line['line_number'],
+					'user' => $sip_user,
+					'profile' => $registration['profile'],
+					'user_agent' => $registration['agent'],
+					'contact_ip' => $registration['network_ip'],
+				];
+				//each registered user is sent once
+				$targets[$registration['profile'] . ' ' . $sip_user] = $registration;
+			}
+		}
+		if (empty($targets)) {
+			throw new api_exception(409, 'not_registered', "The phone isn't registered to the PBX. Check that it is plugged in and online.");
+		}
+
+		//send the NOTIFY with the event of the phone's vendor
+		foreach ($targets as $target => $registration) {
+			$vendor = strtolower((string)$device['device_vendor']);
+			if (!in_array($vendor, self::notify_vendors, true)) {
+				$vendor = (string)device::get_vendor_by_agent($registration['agent']);
+			}
+			if (!in_array($vendor, self::notify_vendors, true)) {
+				throw new api_exception(409, 'unsupported', "The PBX has no '$action' event for this device's vendor.");
+			}
+			[$profile, $sip_user] = explode(' ', $target);
+			$command = 'luarun app.lua event_notify ' . $profile . ' ' . $action . ' ' . $sip_user . ' ' . $vendor;
+			$reply = event_socket::api($command);
+			$reply = is_string($reply) ? trim($reply) : '';
+			if (strpos($reply, '+OK') !== 0) {
+				error_log('api: device ' . $id . ' ' . $action . ' failed: ' . $command . ': ' . $reply);
+				throw new api_exception(502, 'switch_unavailable', 'The switch did not send the event' . ($reply === '' ? '.' : ': ' . substr($reply, 0, 200)));
+			}
+			event_socket::api('log notice [api] ' . $command);
+			if ($limit !== null) {
+				ftruncate($limit, 0);
+				rewind($limit);
+				fwrite($limit, (string)time());
+				fflush($limit);
+			}
+		}
+
+		api_response::data([
+			'device_uuid' => $id,
+			'action' => $action,
+			'notified' => $notified,
+			'not_registered' => $not_registered,
+		], 202);
+	}
+
+	/**
+	 * Stop with 429 when the device was sent a reboot less than a minute ago,
+	 * so a double click does not restart a phone twice. The time of the last
+	 * reboot is kept in a file because nothing about a notify is saved in the
+	 * database.
+	 *
+	 * @return resource The locked file; member_post() writes the time to it when the reboot is sent
+	 */
+	private function reboot_limit(string $device_uuid) {
+		$file = fopen(sys_get_temp_dir() . '/fusionpbx_api_reboot_' . $device_uuid, 'c+');
+		if ($file === false || !flock($file, LOCK_EX)) {
+			throw new api_exception(500, 'internal_error', 'The reboot limit could not be checked.');
+		}
+		$wait = self::reboot_interval - (time() - (int)stream_get_contents($file));
+		if ($wait > 0 && $wait <= self::reboot_interval) {
+			header('Retry-After: ' . $wait);
+			throw new api_exception(429, 'rate_limited', 'This device was sent a reboot less than ' . self::reboot_interval . ' seconds ago. Try again in ' . $wait . ' seconds.');
+		}
+		return $file;
+	}
+
+	/**
+	 * The registrations on every enabled SIP profile.
+	 *
+	 * @return array Each with profile, user and host (lower case), contact, agent and network_ip
+	 */
+	private function registrations(): array {
+		$rows = $this->database->select("select sip_profile_name from v_sip_profiles where sip_profile_enabled = true ", null, 'all');
+		$profiles = array_column(is_array($rows) ? $rows : [], 'sip_profile_name');
+		$registrations = [];
+		$answered = false;
+		foreach ($profiles as $profile) {
+			if (!preg_match('/^[A-Za-z0-9_.-]+$/', (string)$profile)) {
+				continue;
+			}
+			$xml_string = event_socket::api('sofia xmlstatus profile ' . $profile . ' reg');
+			if (!is_string($xml_string) || trim($xml_string) === '') {
+				continue;
+			}
+			$answered = true;
+			if (strpos($xml_string, '<profile>') === false) {
+				//the profile is not running
+				continue;
+			}
+			//remove what the switch does not escape, as the Registrations page does
+			$xml_string = preg_replace('/&(?!(?:lt|gt|amp|quot|apos|#\d+|#x[\da-f]+);)/i', '&amp;', trim($xml_string));
+			$xml_string = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/', '', $xml_string);
+			$xml = @simplexml_load_string($xml_string);
+			if ($xml === false || !isset($xml->registrations->registration)) {
+				continue;
+			}
+			foreach ($xml->registrations->registration as $row) {
+				$user = explode('@', strtolower((string)$row->user), 2);
+				//the user and host go into the command to the switch
+				if (count($user) !== 2 || !preg_match('/^[a-z0-9_.+*#-]+$/', $user[0]) || !preg_match('/^[a-z0-9_.:-]+$/', $user[1])) {
+					continue;
+				}
+				$registrations[] = [
+					'profile' => $profile,
+					'user' => $user[0],
+					'host' => $user[1],
+					'contact' => (string)$row->contact,
+					'agent' => (string)$row->agent,
+					'network_ip' => (string)$row->{'network-ip'},
+				];
+			}
+		}
+		if (!$answered) {
+			throw new api_exception(502, 'switch_unavailable', 'The switch did not return the registrations.');
+		}
+		return $registrations;
 	}
 
 	/**

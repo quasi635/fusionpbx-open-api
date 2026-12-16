@@ -245,6 +245,7 @@ Advanced > Database Transactions under the key's user.
 | `409` | `limit_reached` | The domain's limit for this resource (a FusionPBX `limit` setting) is reached |
 | `409` | `unsupported` | The server's configuration is not supported for this action |
 | `422` | `validation_failed` | A field is missing or invalid |
+| `429` | `rate_limited` | The action was repeated too soon; `Retry-After` has the seconds to wait |
 | `502` | `switch_error` | FreeSWITCH refused the command |
 | `503` | `switch_unavailable` | FreeSWITCH could not be reached on the event socket |
 | `500` | `save_failed`, `delete_failed`, `internal_error` | The change was not made; details are in the server's PHP error log |
@@ -1223,6 +1224,7 @@ phone. Permission prefix: `device_`; every action also needs
 | `POST` | `/v1/devices` | `device_add` (and the list permissions below) |
 | `PUT`/`PATCH` | `/v1/devices/{uuid}` | `device_edit` (and the list permissions below) |
 | `DELETE` | `/v1/devices/{uuid}` | `device_delete` |
+| `POST` | `/v1/devices/{uuid}/notify` | `device_edit` |
 
 Permissions for the nested lists:
 
@@ -1446,6 +1448,64 @@ are rewritten after a create or update.
 ### Delete
 
 `204`. Removes the device with its lines, keys and settings.
+
+### Re-provision or reboot
+
+`POST /v1/devices/{uuid}/notify` tells the phone to fetch its configuration
+again, or to restart. It does for one device what the **Provision** and
+**Reboot** buttons of Status > Registrations do.
+
+```bash
+curl -X POST "https://pbx.example.com/app/api/v1/devices/9d3f6a2b-7c41-4e85-a0d9-2b6f1c8e7a43/notify?domain_uuid=$DOMAIN" \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"action": "check_sync"}'
+```
+
+| `action` | What the phone does |
+| --- | --- |
+| `check_sync` | Fetches its configuration and applies it. Most phones restart only if a changed setting needs it, so calls in progress are kept |
+| `reboot` | Restarts and provisions on the way up. A call in progress is dropped. At most once per device per 60 seconds |
+
+`202`: the event was sent to at least one line; the phone acts on it within a
+few seconds. Nothing is saved. `device_provisioned_date` and
+`device_provisioned_ip` change when the phone has fetched its configuration,
+which is how to confirm it worked.
+
+```json
+{
+  "data": {
+    "device_uuid": "9d3f6a2b-7c41-4e85-a0d9-2b6f1c8e7a43",
+    "action": "check_sync",
+    "notified": [
+      {"line_number": 1, "user": "101@acme.example.com", "profile": "internal",
+       "user_agent": "Yealink SIP-T27G 69.86.0.15", "contact_ip": "203.0.113.24"}
+    ],
+    "not_registered": []
+  }
+}
+```
+
+`notified` has one entry for each registration of each enabled line;
+`not_registered` lists the numbers of the enabled lines with no registration.
+The event is sent once to each registered user, even when several lines use
+the same extension.
+
+The event goes to the SIP user, so when other phones are registered to the
+same extension they receive it as well, unless this device's MAC address is
+in its registration (contact or user agent). The event is the one of the
+device's `device_vendor`, or of the registration's user agent when the vendor
+is not set.
+
+| Status | `code` | When |
+| --- | --- | --- |
+| `409` | `no_lines` | The device has no enabled line |
+| `409` | `not_registered` | None of the enabled lines is registered, so there is nothing to send to |
+| `409` | `unsupported` | The PBX has no event for the device's vendor |
+| `422` | `validation_failed` | `action` is missing or not `check_sync` / `reboot` |
+| `429` | `rate_limited` | A `reboot` was sent to this device less than 60 seconds ago; `Retry-After` has the seconds to wait |
+| `502` | `switch_unavailable` | The event socket could not be reached, or FreeSWITCH refused the command; the message has its reply |
+
+There is no route for several devices at once: send one request per device.
 
 ---
 
